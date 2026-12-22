@@ -7438,6 +7438,159 @@ class TestSessionsAreJoinedForYou:
         coordinator._import_provider = object()
         assert await coordinator._async_outlook_slots(slots, until) is slots
 
+    def _hold_an_hour(self, hass, hours_ahead=18):
+        """The Octopus entity listing one free hour as held."""
+        start, end = self._hour(hours_ahead)
+        hass.states.async_set(
+            self.POWER_UP,
+            "on",
+            {
+                "available_events": [],
+                "events": [
+                    {
+                        "id": "1",
+                        "code": "HELD",
+                        "start": start.isoformat(),
+                        "end": end.isoformat(),
+                    }
+                ],
+            },
+        )
+        return start, end
+
+    @staticmethod
+    def _doubts(sent):
+        """The held-hour messages among whatever else the harness alerted."""
+        return [
+            m for m in sent if m["title"] == "Battery: a booked free hour may go unused"
+        ]
+
+    async def _look_twice(self, hass, coordinator):
+        """Two reviews, as if half an hour apart."""
+        await self._cycle(hass, coordinator)
+        coordinator._join_ledger()["held_checked"] = None
+        await self._cycle(hass, coordinator)
+
+    async def test_a_held_hour_that_will_go_unused_is_said_once_in_time_to_cancel(
+        self, hass
+    ):
+        """Nothing can be cancelled from here, so the user is told: after the
+        doubt has stood for two looks, and once."""
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass)  # joining itself is off
+        self._hold_an_hour(hass)
+        coordinator.settings.away = True
+        await self._cycle(hass, coordinator)
+        assert self._doubts(sent) == [], "said on the first look"
+        coordinator._join_ledger()["held_checked"] = None
+        await self._cycle(hass, coordinator)
+        assert len(self._doubts(sent)) == 1
+        assert "set to Away" in self._doubts(sent)[0]["message"]
+        coordinator._join_ledger()["held_checked"] = None
+        await self._cycle(hass, coordinator)
+        assert len(self._doubts(sent)) == 1
+
+    async def test_an_hour_the_plan_will_not_charge_in_is_questioned(self, hass):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass)
+        self._arm(coordinator, controlling=False)
+        self._hold_an_hour(hass)
+        await self._look_twice(hass, coordinator)
+        doubts = self._doubts(sent)
+        assert len(doubts) == 1 and "not driving the inverter" in doubts[0]["message"]
+
+    async def test_a_held_hour_worth_having_is_left_in_peace(self, hass):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass)
+        self._hold_an_hour(hass)
+        await self._look_twice(hass, coordinator)
+        assert self._doubts(sent) == []
+
+    async def test_a_doubt_that_passes_is_not_reported(self, hass):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass)
+        self._hold_an_hour(hass)
+        coordinator.settings.away = True
+        await self._cycle(hass, coordinator)
+        coordinator.settings.away = False
+        coordinator._join_ledger()["held_checked"] = None
+        await self._cycle(hass, coordinator)
+        coordinator.settings.away = True
+        coordinator._join_ledger()["held_checked"] = None
+        await self._cycle(hass, coordinator)
+        assert self._doubts(sent) == [], "one look, a clear one, then one look: never two"
+
+    async def test_an_hour_days_off_is_not_questioned_yet(self, hass):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass)
+        self._hold_an_hour(hass, hours_ahead=30)
+        coordinator.settings.away = True
+        await self._look_twice(hass, coordinator)
+        assert self._doubts(sent) == []
+
+    async def test_an_hour_cancelled_on_the_octopus_site_is_dropped_and_not_rebooked(
+        self, hass
+    ):
+        """Kept on the record here, a cancelled hour was still planned as free
+        and charged through at the day rate. And a cancellation is somebody's
+        decision: the same hour is not booked again."""
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="2", cost=2, hours=(18,))
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1
+        ledger = coordinator._join_ledger()
+        code = calls[0][1]["event_code"]
+        start, end = self._hour(18)
+
+        # The entity catches up: held.
+        hass.states.async_set(
+            self.POWER_UP,
+            "on",
+            {
+                "available_events": [],
+                "events": [
+                    {
+                        "id": "1",
+                        "code": code,
+                        "start": start.isoformat(),
+                        "end": end.isoformat(),
+                    }
+                ],
+            },
+        )
+        hass.states.async_set(self.TOKENS, "0")
+        await self._cycle(hass, coordinator)
+        assert ledger["booked"][code]["confirmed"] is True
+        assert len([s for s in coordinator.plan.slots if s.import_price == 0.0]) == 2
+
+        # Cancelled on the site: back on offer, tokens returned.
+        self._offer_happy_hours(hass, tokens="2", cost=2, hours=(18,))
+        await self._cycle(hass, coordinator)
+        assert ledger["booked"] == {}
+        assert code in ledger["declined"]
+        assert coordinator.sessions == []
+        assert all(s.import_price > 0 for s in coordinator.plan.slots)
+        ledger["quiet_until"] = None
+        ledger["retry"].clear()
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1, "booked again after being cancelled"
+
+    async def test_a_booking_that_never_shows_as_held_is_forgotten(self, hass):
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="2", cost=2, hours=(18,))
+        await self._cycle(hass, coordinator)
+        ledger = coordinator._join_ledger()
+        code = calls[0][1]["event_code"]
+        # Minutes later the entity still has it on offer: too soon to say.
+        await self._cycle(hass, coordinator)
+        assert code in ledger["booked"]
+        ledger["booked"][code]["at"] -= timedelta(minutes=31)
+        await self._cycle(hass, coordinator)
+        assert ledger["booked"] == {}
+        assert code not in ledger["declined"]
+
     async def test_a_day_filling_up_out_of_view_is_said_once_and_not_booked(self, hass):
         calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
         sent = self._phone(hass)

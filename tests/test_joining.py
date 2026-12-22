@@ -10,6 +10,7 @@ from custom_components.ess_controller.joining import (
     Offer,
     choose_happy_hours,
     filling_days,
+    held_hour_value,
     joinable,
     parse_offers,
     with_free_window,
@@ -419,4 +420,69 @@ class TestChoosingTheFreeHours:
         assert zero == [datetime(2026, 12, 25, 15, 0), datetime(2026, 12, 25, 15, 30)]
         assert day[38].import_price == pytest.approx(DAY), (
             "the caller's slots are untouched"
+        )
+
+
+class TestWhatAHeldHourIsWorth:
+    """Asked again as the day approaches, so the user can be told in time."""
+
+    @staticmethod
+    def _value(load=0.65, pv=None, hour=15):
+        day = slots(load)
+        for index, kwh in (pv or {}).items():
+            day[index].pv_kwh = kwh
+        start = datetime(2026, 12, 25, hour)
+        end = start + timedelta(hours=1)
+        return held_hour_value(
+            with_free_window(day, start, end),
+            20.0,
+            battery(),
+            grid(),
+            OptimiserSettings(fill_price=NIGHT, refill_price=NIGHT),
+            start,
+            end,
+            lambda _moment: DAY,
+        )
+
+    def test_a_heating_day_s_afternoon_hour_is_worth_keeping(self):
+        assert self._value() > 100.0
+
+    def test_an_hour_the_sun_has_already_filled_the_pack_for_is_worth_nothing(self):
+        sunny = dict.fromkeys(
+            range(26, 40), 2.5
+        )  # 09:00 to 16:00, far more than the house
+        assert self._value(load=0.1, pv=sunny) < 10.0
+
+    def test_an_hour_the_plan_cannot_see_has_no_value_to_report(self):
+        day = slots()
+        start = datetime(2027, 1, 5, 15)
+        assert (
+            held_hour_value(
+                day,
+                20.0,
+                battery(),
+                grid(),
+                OptimiserSettings(fill_price=NIGHT, refill_price=NIGHT),
+                start,
+                start + timedelta(hours=1),
+                lambda _moment: DAY,
+            )
+            is None
+        )
+
+    def test_an_hour_with_no_ordinary_price_has_no_value_to_report(self):
+        day = slots()
+        start = datetime(2026, 12, 25, 15)
+        assert (
+            held_hour_value(
+                day,
+                20.0,
+                battery(),
+                grid(),
+                OptimiserSettings(fill_price=NIGHT, refill_price=NIGHT),
+                start,
+                start + timedelta(hours=1),
+                lambda _moment: None,
+            )
+            is None
         )

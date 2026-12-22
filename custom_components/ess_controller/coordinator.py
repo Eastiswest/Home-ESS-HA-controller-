@@ -293,6 +293,16 @@ HAPPY_HOUR_REVIEW = timedelta(minutes=30)
 HAPPY_HOUR_SETTLE = timedelta(hours=2)
 # How far ahead free hours are scored, on a tariff priced that far out.
 HAPPY_HOUR_OUTLOOK = timedelta(days=7)
+# How long a booking may go unlisted by the Octopus entity before it is
+# taken not to have happened.
+BOOKING_CONFIRM = timedelta(minutes=30)
+# Held free hours are looked at again from a day ahead until this close to
+# the start, and questioned only when worth less than the floor, in minor
+# units, on two looks running.
+HELD_REVIEW_WINDOW = timedelta(hours=24)
+HELD_REVIEW_LATEST = timedelta(minutes=10)
+HELD_WORTH_FLOOR = 20.0
+HELD_DOUBT_LOOKS = 2
 # No tokens are spent this soon after start-up.
 JOIN_STARTUP_PAUSE = timedelta(minutes=10)
 
@@ -1708,6 +1718,10 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "retry": {},
                 "booked": {},
                 "warned": set(),
+                "declined": {},
+                "doubts": {},
+                "doubted": {},
+                "held_checked": None,
                 "quiet_until": None,
                 "lock": asyncio.Lock(),
             },
@@ -1719,7 +1733,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Beside the loop, never in it: the calls go to the supplier through
         another integration, and a slow answer must not hold the battery up.
         """
-        if not self.joins_sessions:
+        if not (self.joins_sessions or self._watches_held_hours(now)):
             return
         if self._join_task is not None and not self._join_task.done():
             return
@@ -1747,11 +1761,16 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 code: hour for code, hour in ledger["booked"].items() if hour["end"] > now
             }
             ledger["warned"] = {day for day in ledger["warned"] if day >= now.date()}
+            for name in ("declined", "doubted"):
+                ledger[name] = {
+                    key: end for key, end in ledger[name].items() if end > now
+                }
             # Each on its own: one entity publishing something unreadable
             # must not stop the other scheme being joined.
             for step in (
                 self._async_join_power_downs(now, ledger),
                 self._async_book_happy_hours(now, slots, soc, ledger),
+                self._async_review_held_hours(now, slots, soc, ledger),
             ):
                 try:
                     await step
@@ -1832,6 +1851,8 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, now: datetime, ledger: dict[str, Any]
     ) -> None:
         """Join every Power Down session on offer: it costs nothing to be in."""
+        if not self.joins_sessions:
+            return
         service = next(
             (
                 name
@@ -1947,6 +1968,8 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, now: datetime, slots: list[Any], soc: float, ledger: dict[str, Any]
     ) -> None:
         """Spend tokens on the free hours the plan values most."""
+        if not self.joins_sessions:
+            return
         if not self.hass.services.has_service(OCTOPUS_DOMAIN, JOIN_HAPPY_HOUR_SERVICE):
             self._join_note = "the Octopus Energy integration has no happy hour action"
             return
@@ -2008,7 +2031,11 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 tokens,
                 now,
                 held=held,
-                skip=frozenset(ledger["retry"]) | frozenset(ledger["booked"]),
+                skip=(
+                    frozenset(ledger["retry"])
+                    | frozenset(ledger["booked"])
+                    | frozenset(ledger["declined"])
+                ),
             )
         )
         self._join_note = (
@@ -2030,6 +2057,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "end": offer.end,
                 "tokens": offer.token_cost,
                 "entity_id": offer.entity_id,
+                "at": now,
             }
             title, message = alerts.booked_alert(
                 dt_util.as_local(offer.start),
@@ -2038,6 +2066,127 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 booking.value or 0.0,
             )
             await self._async_notify(title, message, f"join_{offer.code}")
+
+    def _plan_is_driving(self) -> bool:
+        return bool(
+            self.settings.controlling
+            and self.settings.strategy == STRATEGY_AUTO
+            and self.override is None
+        )
+
+    def _upcoming_free_hours(self, now: datetime) -> list[SessionEvent]:
+        """Free hours held and close enough to be worth a second look."""
+        return [
+            session
+            for session in self.sessions
+            if session.kind == KIND_FREE_ELECTRICITY
+            and HELD_REVIEW_LATEST <= session.start - now <= HELD_REVIEW_WINDOW
+        ]
+
+    def _watches_held_hours(self, now: datetime) -> bool:
+        return bool(
+            self.settings.sessions_enabled
+            and self._notify_service() is not None
+            and self._upcoming_free_hours(now)
+        )
+
+    async def _async_review_held_hours(
+        self, now: datetime, slots: list[Any], soc: float, ledger: dict[str, Any]
+    ) -> None:
+        """Say so, in time to cancel, when a held free hour will go unused.
+
+        A booking cannot be cancelled from here, and should not be on a
+        forecast alone: a wrong cancellation loses an hour that may have
+        filled since. So the user is told, once, after the doubt has stood
+        for two looks half an hour apart.
+        """
+        if self._notify_service() is None:
+            return
+        upcoming = self._upcoming_free_hours(now)
+        if not upcoming:
+            ledger["doubts"] = {}
+            return
+        if ledger["held_checked"] is not None and (
+            now - ledger["held_checked"] < HAPPY_HOUR_REVIEW
+        ):
+            return
+        ledger["held_checked"] = now
+        doubts: dict[str, int] = {}
+        for session in upcoming:
+            key = session.start.isoformat()
+            if key in ledger["doubted"]:
+                continue
+            reason = await self._held_hour_doubt(session, slots, soc)
+            if reason is None:
+                continue
+            doubts[key] = ledger["doubts"].get(key, 0) + 1
+            if doubts[key] < HELD_DOUBT_LOOKS:
+                continue
+            ledger["doubted"][key] = session.end
+            title, message = alerts.held_doubt_alert(
+                dt_util.as_local(session.start), dt_util.as_local(session.end), reason
+            )
+            await self._async_notify(title, message, f"held_{key}")
+        ledger["doubts"] = doubts
+
+    async def _held_hour_doubt(
+        self, session: SessionEvent, slots: list[Any], soc: float
+    ) -> str | None:
+        """Why a held free hour looks like going unused, or None if it does not."""
+        if self.settings.away:
+            return "the house is set to Away"
+        if not self._plan_is_driving():
+            return "the plan is not driving the inverter, so nothing will charge in it"
+        if not self.battery.valid:
+            return None
+        raw = self._raw_import_prices
+        value = await self.hass.async_add_executor_job(
+            joining.held_hour_value,
+            slots,
+            soc,
+            self.battery_spec(),
+            self.grid_spec(),
+            self.optimiser_settings(),
+            session.start,
+            session.end,
+            raw.price_at if raw is not None else (lambda _moment: None),
+        )
+        if value is None or value >= HELD_WORTH_FLOOR:
+            return None
+        return f"it is now worth about {max(value, 0.0):.0f}p on the forecast"
+
+    def _reconcile_bookings(
+        self,
+        now: datetime,
+        ledger: dict[str, Any],
+        listed: set[tuple[datetime, datetime]],
+    ) -> None:
+        """Drop hours booked here that the Octopus entity says are not held.
+
+        The record made at booking stands in for the entity only until the
+        entity catches up. After that the entity is the truth: an hour it
+        listed and no longer does was cancelled on the Octopus site, and kept
+        on here it was still planned as free and charged through at the day
+        rate. A cancelled hour is not booked again; that was somebody's
+        decision.
+        """
+        mine = set(_as_list(self.options.get(CONF_FREE_SESSION_ENTITIES)))
+        on_offer = {offer.code for offer in self._offers(CONF_FREE_SESSION_ENTITIES)}
+        for code, hour in list(ledger["booked"].items()):
+            if hour["entity_id"] not in mine:
+                continue
+            state = self.hass.states.get(hour["entity_id"])
+            if state is None or not isinstance(state.attributes.get("events"), list):
+                continue  # nothing to check against just now
+            if (hour["start"], hour["end"]) in listed:
+                hour["confirmed"] = True
+            elif hour.get("confirmed"):
+                _LOGGER.info("Free hour %s is no longer held; it was cancelled", code)
+                del ledger["booked"][code]
+                ledger["declined"][code] = hour["end"]
+            elif code in on_offer and now - hour["at"] >= BOOKING_CONFIRM:
+                _LOGGER.info("Free hour %s never showed as held; forgetting it", code)
+                del ledger["booked"][code]
 
     def _remember_window_aim(self, now: datetime) -> None:
         """Where the plan means the current cheap window to end, kept until then."""
@@ -3081,6 +3230,8 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             (s.start, s.end) for s in self.sessions if s.kind == KIND_FREE_ELECTRICITY
         }
         mine = set(_as_list(options.get(CONF_FREE_SESSION_ENTITIES)))
+        if ledger:
+            self._reconcile_bookings(now, ledger, listed)
         for hour in ledger["booked"].values() if ledger else ():
             if hour["entity_id"] in mine and (hour["start"], hour["end"]) not in listed:
                 self.sessions.append(

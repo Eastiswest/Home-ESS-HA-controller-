@@ -7,6 +7,7 @@ from datetime import datetime
 from custom_components.ess_controller.alerts import (
     booked_alert,
     filling_alert,
+    held_doubt_alert,
     join_failed_alert,
     joined_alert,
     problem_alert,
@@ -88,3 +89,11 @@ class TestJoiningAlerts:
         assert title == "Battery: free hours are filling up"
         assert "Fri 25 Dec" in message and "until Thu 14:00" in message
         assert "yet" in filling_alert(self.START.date(), None)[1]
+
+    def test_a_held_hour_in_doubt_says_why_and_how_to_cancel(self):
+        title, message = held_doubt_alert(
+            self.START, self.END, "the house is set to Away"
+        )
+        assert title == "Battery: a booked free hour may go unused"
+        assert message.startswith("Fri 25 Dec 15:00 to 16:00: the house is set to Away.")
+        assert "five minutes before" in message

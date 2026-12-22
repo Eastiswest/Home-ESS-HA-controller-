@@ -71,3 +71,12 @@ def filling_alert(day, seen_at) -> tuple[str, str]:
 def join_failed_alert(what: str, start, end, error: str) -> tuple[str, str]:
     """A join or booking the supplier refused."""
     return f"{PREFIX}: could not join {what}", f"{_when(start, end)}: {error}"
+
+
+def held_doubt_alert(start, end, reason: str) -> tuple[str, str]:
+    """A free hour already held that no longer looks like it will be used."""
+    return (
+        f"{PREFIX}: a booked free hour may go unused",
+        f"{_when(start, end)}: {reason}. If it was booked with tokens, you can "
+        "cancel it on the Octopus site until five minutes before it starts.",
+    )

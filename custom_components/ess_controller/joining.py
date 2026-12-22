@@ -321,3 +321,44 @@ def filling_days(
             seen_at = max(offer.end for offer in listed) + beyond - length
         found.append((day, seen_at))
     return found
+
+
+def held_hour_value(
+    slots: list[HorizonSlot],
+    start_soc: float,
+    battery: BatterySpec,
+    grid: GridSpec,
+    settings: OptimiserSettings,
+    start: datetime,
+    end: datetime,
+    price_without: Callable[[datetime], float | None],
+) -> float | None:
+    """What a free hour already held is saving, in minor units.
+
+    The plan's cost with the hour at its ordinary price, less its cost with
+    the hour free; scored like an hour on offer, so the two figures mean the
+    same thing. None when the horizon does not cover the hour or its ordinary
+    price is not known.
+    """
+    inside = [slot for slot in slots if slot.start >= start and slot.end <= end]
+    if not inside:
+        return None
+    priced: list[HorizonSlot] = []
+    for slot in slots:
+        if slot.start >= start and slot.end <= end:
+            price = price_without(slot.start)
+            if price is None:
+                return None
+            priced.append(replace(slot, import_price=price))
+        else:
+            priced.append(slot)
+    fixed = replace(
+        settings,
+        terminal_mode=TERMINAL_MODE_FIXED,
+        terminal_rate=_terminal_rate(priced, settings),
+    )
+    free = with_free_window(slots, start, end)
+    return (
+        optimise(priced, start_soc, battery, grid, fixed).net_cost
+        - optimise(free, start_soc, battery, grid, fixed).net_cost
+    )
