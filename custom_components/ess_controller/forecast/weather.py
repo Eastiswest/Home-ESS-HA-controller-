@@ -13,8 +13,8 @@ from __future__ import annotations
 import logging
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -159,6 +159,27 @@ class WeatherSeries:
                 )
             )
         return cls(points)
+
+    def carried_on(self, until: datetime) -> WeatherSeries:
+        """The forecast with its last day repeated out to ``until``.
+
+        Past its end a series answers with its final point, which is right
+        for an hour or two and wrong for days: one night-time reading held
+        for a week, and a different one each time the forecast moves on.
+        """
+        if not self._points or self._times[-1] >= until:
+            return self
+        last_day = [
+            p for p in self._points if p.time > self._times[-1] - timedelta(days=1)
+        ]
+        points = list(self._points)
+        for days in range(1, 15):
+            if points[-1].time >= until:
+                break
+            points.extend(
+                replace(p, time=p.time + timedelta(days=days)) for p in last_day
+            )
+        return WeatherSeries(points)
 
     def _interpolate(self, moment: datetime, attribute: str) -> float | None:
         if not self._points:

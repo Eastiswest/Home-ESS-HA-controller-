@@ -7092,6 +7092,15 @@ class TestSessionsAreJoinedForYou:
         )
         hass.states.async_set(self.TOKENS, tokens)
 
+    @staticmethod
+    def _one_day_ahead(days: int = 4) -> tuple[int, ...]:
+        """Four hours from 10:00 on one day, ``days`` after today, as hours
+        ahead: counted from now they straddled midnight on a late run."""
+        from homeassistant.util import dt as dt_util
+
+        first = 24 - dt_util.utcnow().hour + 24 * (days - 1) + 10
+        return tuple(range(first, first + 4))
+
     async def _cycle(self, hass, coordinator):
         await coordinator.async_refresh()
         if coordinator._join_task is not None:
@@ -7398,13 +7407,30 @@ class TestSessionsAreJoinedForYou:
         calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
         sent = self._phone(hass)
         coordinator = await self._coordinator(hass, auto_join_sessions=True)
-        self._offer_happy_hours(hass, tokens="2", cost=2, hours=(96, 97, 98, 99))
+        self._offer_happy_hours(hass, tokens="2", cost=2, hours=self._one_day_ahead())
         await self._cycle(hass, coordinator)
         assert len(calls) == 1, coordinator.diagnostics()["joining"]
         assert [m["title"] for m in sent] == ["Battery: booked a free hour"]
         # The plan itself still ends where it always did.
         reach = coordinator.plan.slots[-1].end - coordinator.plan.slots[0].start
         assert reach <= timedelta(hours=37)
+
+    async def test_a_day_whose_last_hour_is_taken_is_still_scored_ahead(self, hass):
+        """The late hours fill first, and a day is in view from its last
+        listed hour: stopping at the last bookable one left it unscored."""
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="2", cost=2, hours=self._one_day_ahead())
+        state = hass.states.get(self.POWER_UP)
+        offers = [dict(offer) for offer in state.attributes["available_events"]]
+        offers[-1]["availability"] = "FULL"
+        hass.states.async_set(
+            self.POWER_UP, "on", {"available_events": offers, "events": []}
+        )
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1, coordinator.diagnostics()["joining"]
+        assert calls[0][1]["event_code"] != offers[-1]["code"]
 
     async def test_the_longer_look_ahead_follows_the_schedule_and_changes_nothing(
         self, hass
@@ -7429,6 +7455,12 @@ class TestSessionsAreJoinedForYou:
         extra = longer[len(slots) :]
         assert {s.import_price for s in extra} == {9.5, 33.56}
         assert all(s.load_kwh > 0 for s in extra)
+        # Not the plan's last half-hour carried on, which can be a session's.
+        from dataclasses import replace
+
+        inside_a_session = [*slots[:-1], replace(slots[-1], export_price=130.0)]
+        carried = await coordinator._async_outlook_slots(inside_a_session, until)
+        assert {s.export_price for s in carried[len(slots) :]} == {0.0}
         assert before == (
             coordinator._horizon_end,
             dict(coordinator._diagnostics),

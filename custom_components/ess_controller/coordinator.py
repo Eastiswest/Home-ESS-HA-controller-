@@ -1918,10 +1918,21 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return slots
         start = slots[-1].end
         prices = await provider.async_fetch(start, until)
+        # Export only where it is known that far out, and nothing otherwise:
+        # the plan's last half-hour can be inside a session, and carried on
+        # for days its price made every free hour look worth exporting from.
+        exports = None
+        if isinstance(
+            self._export_provider, (TimeOfUseTariffProvider, FixedTariffProvider)
+        ):
+            exports = await self._export_provider.async_fetch(start, until)
         boundaries = slot_boundaries(start, until)
         if not boundaries:
             return slots
-        sun, demand, uplift, day_uplift, trim, sun_ratio = self._forecast_for(boundaries)
+        weather = self._weather.carried_on(until) if self._weather else self._weather
+        sun, demand, uplift, day_uplift, trim, sun_ratio = self._forecast_for(
+            boundaries, weather
+        )
         extra: list[Any] = []
         for index, (begin, end) in enumerate(boundaries):
             price = prices.price_at(begin)
@@ -1932,7 +1943,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     start=begin,
                     end=end,
                     import_price=price,
-                    export_price=slots[-1].export_price,
+                    export_price=(exports.price_at(begin) if exports else None) or 0.0,
                     pv_kwh=sun[index].kwh * sun_ratio,
                     load_kwh=max(
                         demand[index].kwh
@@ -2001,10 +2012,12 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         held = self._held_free_hours(now, ledger)
         priced = [offer for offer in joining.joinable(offers, now) if offer.token_cost]
         if priced:
+            # To the last hour listed, taken or not: a day counts as in view
+            # from its last listed hour, and the late ones fill first.
             slots = await self._async_outlook_slots(
                 slots,
                 min(
-                    max(offer.end for offer in priced) + joining.VIEW_BEYOND,
+                    max(offer.end for offer in offers) + joining.VIEW_BEYOND,
                     now + HAPPY_HOUR_OUTLOOK,
                 ),
             )
@@ -2955,13 +2968,15 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {"used": len(future)}
 
     def _forecast_for(
-        self, boundaries: list[tuple[datetime, datetime]]
+        self, boundaries: list[tuple[datetime, datetime]], weather: Any = None
     ) -> tuple[list[Any], list[Any], list[float], list[float], list[float], float]:
         """Sun and load for each of ``boundaries``, with the hedges on the load.
 
         Reads the models and the log and changes nothing, so it serves both
-        the plan's own horizon and a longer look ahead.
+        the plan's own horizon and a longer look ahead; ``weather`` stands in
+        for the plan's own forecast where the look goes past its end.
         """
+        weather = self._weather if weather is None else weather
         solar = SolarForecaster(
             self.learning_store.model,
             peak_power_kw=float(
@@ -2984,13 +2999,11 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         solar_predictions = solar.predict_series(
             boundaries,
             self._solar_forecast,
-            self._weather,
+            weather,
             dt_util.as_local,
             self._solar_daily_totals,
         )
-        load_predictions = load.predict_series(
-            boundaries, self._weather, dt_util.as_local
-        )
+        load_predictions = load.predict_series(boundaries, weather, dt_util.as_local)
         if self.settings.away:
             # Nobody home: the learned profile is the wrong house. A flat
             # standby figure, with no hedges on top -- they are measured
