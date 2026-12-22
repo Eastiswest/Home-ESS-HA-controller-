@@ -7,7 +7,7 @@ from typing import Final
 
 DOMAIN: Final = "ess_controller"
 NAME: Final = "AI ESS Controller"
-VERSION: Final = "0.26.35"
+VERSION: Final = "0.26.36"
 MANUFACTURER: Final = "AI ESS Controller"
 
 PLATFORMS: Final = [
