@@ -80,3 +80,44 @@ def held_doubt_alert(start, end, reason: str) -> tuple[str, str]:
         f"{_when(start, end)}: {reason}. If it was booked with tokens, you can "
         "cancel it on the Octopus site until five minutes before it starts.",
     )
+
+
+def wheel_alert(fuel: str, prizes: list[int | None]) -> tuple[str, str]:
+    """Wheel of Fortune spins made on the user's behalf.
+
+    Octopus does not say what a prize value is counted in, so neither does
+    this.
+    """
+    spins = f"{len(prizes)} spin" + ("" if len(prizes) == 1 else "s")
+    won = [str(prize) for prize in prizes if prize]
+    outcome = f"Prize values: {', '.join(won)}." if won else "No prize value reported."
+    return (
+        f"{PREFIX}: spun the Wheel of Fortune",
+        f"{fuel.capitalize()} wheel, {spins}. {outcome}",
+    )
+
+
+def wheel_failed_alert(fuel: str, error: str) -> tuple[str, str]:
+    return (
+        f"{PREFIX}: could not spin the Wheel of Fortune",
+        f"{fuel.capitalize()} wheel: {error}",
+    )
+
+
+def _deadline(ends, now) -> str:
+    if (ends.hour, ends.minute) == (0, 0) and (ends - now).total_seconds() <= 86400:
+        return "midnight tonight"
+    return f"{ends:%a %d %b %H:%M}"
+
+
+def scratchcard_alert(ends, now, last_call: bool) -> tuple[str, str]:
+    """The weekly scratchcard waiting to be played; it cannot be played from here."""
+    if last_call:
+        return (
+            f"{PREFIX}: scratchcard still waiting",
+            f"If you have not scratched it yet, it goes at {_deadline(ends, now)}.",
+        )
+    return (
+        f"{PREFIX}: this week's scratchcard is ready",
+        f"Scratch it in the Octopus app before {_deadline(ends, now)}.",
+    )

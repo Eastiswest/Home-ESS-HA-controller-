@@ -29,7 +29,8 @@ writes nothing until you arm the `Inverter control` switch.
   spell ahead leaves it lean
 - Octopus sessions: plans booked free hours at 0p, and optionally joins every
   Power Down session and spends happy hour tokens on the hours the plan
-  values most, through the Octopus Energy integration
+  values most, through the Octopus Energy integration; the same switch spins
+  Wheel of Fortune spins and reminds you about the weekly scratchcard
 - Phone alerts: pick a notify service and every confirmed fault, its clearing,
   and a cheap window that ended short of its target is pushed to it
 - On a time-of-use schedule fills the pack in the cheapest window every day,

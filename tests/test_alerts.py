@@ -12,6 +12,9 @@ from custom_components.ess_controller.alerts import (
     joined_alert,
     problem_alert,
     resolved_alert,
+    scratchcard_alert,
+    wheel_alert,
+    wheel_failed_alert,
     window_short_alert,
 )
 
@@ -97,3 +100,31 @@ class TestJoiningAlerts:
         assert title == "Battery: a booked free hour may go unused"
         assert message.startswith("Fri 25 Dec 15:00 to 16:00: the house is set to Away.")
         assert "five minutes before" in message
+
+    def test_spins_say_which_wheel_and_what_came_back(self):
+        title, message = wheel_alert("electricity", [20, None, 5])
+        assert title == "Battery: spun the Wheel of Fortune"
+        assert message == "Electricity wheel, 3 spins. Prize values: 20, 5."
+        assert (
+            wheel_alert("gas", [None])[1] == "Gas wheel, 1 spin. No prize value reported."
+        )
+        assert wheel_failed_alert("gas", "No spins left") == (
+            "Battery: could not spin the Wheel of Fortune",
+            "Gas wheel: No spins left",
+        )
+
+    def test_a_scratchcard_says_where_to_play_it_and_by_when(self):
+        monday = datetime(2026, 12, 28, 8, 0)
+        midnight = datetime(2026, 12, 29, 0, 0)
+        assert scratchcard_alert(midnight, monday, False) == (
+            "Battery: this week's scratchcard is ready",
+            "Scratch it in the Octopus app before midnight tonight.",
+        )
+        assert scratchcard_alert(midnight, monday.replace(hour=20), True) == (
+            "Battery: scratchcard still waiting",
+            "If you have not scratched it yet, it goes at midnight tonight.",
+        )
+        odd = datetime(2026, 12, 30, 12, 0)
+        assert scratchcard_alert(odd, monday, False)[1].endswith(
+            "before Wed 30 Dec 12:00."
+        )

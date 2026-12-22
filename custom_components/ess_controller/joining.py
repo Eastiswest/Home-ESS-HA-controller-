@@ -393,3 +393,75 @@ def aware(value: Any) -> datetime | None:
     if isinstance(value, datetime) and value.tzinfo is not None:
         return value
     return None
+
+
+# ---------------------------------------------------------------------------
+# The wheel of fortune and the weekly scratchcard
+# ---------------------------------------------------------------------------
+
+OCTOPLUS_MARK = "_octoplus_"
+SCRATCH_NEW = "new"
+SCRATCH_LAST = "last"
+# A card still waiting this close to its end is mentioned once more.
+SCRATCH_LAST_CALL = timedelta(hours=4)
+# Nothing that can wait is sent to a phone, or done and then reported to
+# one, outside these local hours.
+SOCIABLE_HOURS = (8, 22)
+
+
+def sociable(local_now: datetime) -> bool:
+    """Whether ``local_now`` is a fit time for a message that can wait."""
+    return SOCIABLE_HOURS[0] <= local_now.hour < SOCIABLE_HOURS[1]
+
+
+def account_stems(entity_ids: list[str]) -> list[str]:
+    """The Octopus account behind each entity, as the start of its entity ids.
+
+    ``event.octopus_energy_a_1234_octoplus_power_up_events`` gives
+    ``octopus_energy_a_1234``; the account's other entities are found from it.
+    """
+    stems: list[str] = []
+    for entity_id in entity_ids:
+        _, _, name = str(entity_id).partition(".")
+        stem, mark, _ = name.partition(OCTOPLUS_MARK)
+        if mark and stem and stem not in stems:
+            stems.append(stem)
+    return stems
+
+
+def spins_left(value: Any) -> int:
+    """Spins a wheel sensor reports; none when it reports nothing readable."""
+    try:
+        return max(int(float(value)), 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def spin_outcome(result: Any, entity_id: str) -> tuple[bool, int | None]:
+    """Whether a spin's answer shows it reached the wheel, and what it won.
+
+    Answers are keyed by entity; an empty one reached no entity at all.
+    """
+    if not isinstance(result, dict) or not result:
+        return False, None
+    answer = result.get(entity_id)
+    if answer is None:
+        answer = next(iter(result.values()))
+    prize = answer.get("prize_value") if isinstance(answer, dict) else None
+    try:
+        return True, int(float(prize))
+    except (TypeError, ValueError, OverflowError):
+        return True, None
+
+
+def scratchcard_stage(now: datetime, ends: datetime, told: str | None) -> str | None:
+    """Which reminder a waiting scratchcard is due, if any.
+
+    Once when it appears and once near its end; a card first seen near its
+    end gets the one message, not both.
+    """
+    if ends <= now:
+        return None
+    if ends - now <= SCRATCH_LAST_CALL:
+        return None if told == SCRATCH_LAST else SCRATCH_LAST
+    return None if told else SCRATCH_NEW

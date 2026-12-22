@@ -488,6 +488,91 @@ class TestWhatAHeldHourIsWorth:
         )
 
 
+class TestTheWheelAndTheScratchcard:
+    def test_the_account_is_read_from_the_session_entities(self):
+        from custom_components.ess_controller.joining import account_stems
+
+        assert account_stems(
+            [
+                "event.octopus_energy_a_1234_octoplus_power_down_events",
+                "event.octopus_energy_a_1234_octoplus_power_up_events",
+                "binary_sensor.octopus_energy_a_9_octoplus_saving_sessions",
+                "calendar.somebody_elses_sessions",
+                "nonsense",
+            ]
+        ) == ["octopus_energy_a_1234", "octopus_energy_a_9"]
+
+    @pytest.mark.parametrize(
+        ("state", "spins"),
+        [
+            ("3", 3),
+            ("2.0", 2),
+            ("0", 0),
+            ("-1", 0),
+            ("unavailable", 0),
+            (None, 0),
+            ("nan", 0),
+        ],
+    )
+    def test_spins_are_counted_only_from_a_readable_number(self, state, spins):
+        from custom_components.ess_controller.joining import spins_left
+
+        assert spins_left(state) == spins
+
+    def test_an_answer_that_reached_no_wheel_is_not_a_spin(self):
+        from custom_components.ess_controller.joining import spin_outcome
+
+        wheel = "sensor.wheel"
+        assert spin_outcome({wheel: {"prize_value": 20}}, wheel) == (True, 20)
+        assert spin_outcome({wheel: {"prize_value": None}}, wheel) == (True, None)
+        assert spin_outcome({wheel: {}}, wheel) == (True, None)
+        assert spin_outcome({"sensor.other_name": {"prize_value": 5}}, wheel) == (True, 5)
+        assert spin_outcome({}, wheel) == (False, None)
+        assert spin_outcome(None, wheel) == (False, None)
+
+    def test_a_card_is_mentioned_when_it_appears_and_once_more_near_its_end(self):
+        from custom_components.ess_controller.joining import (
+            SCRATCH_LAST,
+            SCRATCH_NEW,
+            scratchcard_stage,
+        )
+
+        ends = datetime(2026, 12, 29, 0, 0)
+        morning = datetime(2026, 12, 28, 8, 0)
+        evening = datetime(2026, 12, 28, 20, 0)
+        assert scratchcard_stage(morning, ends, None) == SCRATCH_NEW
+        assert scratchcard_stage(morning, ends, SCRATCH_NEW) is None
+        assert (
+            scratchcard_stage(evening - timedelta(minutes=1), ends, SCRATCH_NEW) is None
+        )
+        assert scratchcard_stage(evening, ends, SCRATCH_NEW) == SCRATCH_LAST
+        assert scratchcard_stage(evening, ends, SCRATCH_LAST) is None
+        # First seen in the evening: the one message, not both.
+        assert scratchcard_stage(evening, ends, None) == SCRATCH_LAST
+        assert scratchcard_stage(ends, ends, None) is None
+
+    def test_a_moment_without_a_timezone_is_not_trusted(self):
+        from datetime import UTC
+
+        from custom_components.ess_controller.joining import aware
+
+        assert aware("2026-12-29T00:00:00+00:00") == datetime(2026, 12, 29, tzinfo=UTC)
+        assert aware(datetime(2026, 12, 29, tzinfo=UTC)) == datetime(
+            2026, 12, 29, tzinfo=UTC
+        )
+        assert aware("2026-12-29T00:00:00") is None
+        assert aware("soon") is None
+        assert aware(None) is None
+
+    def test_messages_that_can_wait_keep_to_the_day(self):
+        from custom_components.ess_controller.joining import sociable
+
+        day = datetime(2026, 12, 28)
+        assert [hour for hour in range(24) if sociable(day.replace(hour=hour))] == list(
+            range(8, 22)
+        )
+
+
 class TestTwoHeldHoursOnOneDay:
     """Each valued with the other still free, two hours the pack has room
     for one of both looked worthless, and both were questioned."""

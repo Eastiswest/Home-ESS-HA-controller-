@@ -147,6 +147,9 @@ class RuntimeSettings:
     dashboard_created: bool = False
     """Set once the sidebar dashboard has been offered. Remembered so that
     deleting the dashboard is respected rather than undone on every restart."""
+    scratchcards_told: dict[str, list[str]] = field(default_factory=dict)
+    """Reminder stage and end of each scratchcard already mentioned. Kept
+    across restarts so an update on a Monday does not say it all again."""
     join_memory: dict[str, dict[str, str]] = field(default_factory=dict)
     """Free hours cancelled by the user, and held hours already questioned,
     each with when it ends. A restart that forgot them booked a cancelled

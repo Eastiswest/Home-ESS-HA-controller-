@@ -268,6 +268,9 @@ JOIN_POWER_DOWN_SERVICES = (
 )
 JOIN_HAPPY_HOUR_SERVICE = "join_octoplus_weekend_happy_hour_event"
 POWER_UP_EVENTS_SUFFIX = "_octoplus_power_up_events"
+SPIN_WHEEL_SERVICE = "spin_wheel_of_fortune"
+WHEEL_FUELS = ("electricity", "gas")
+SCRATCHCARD_SUFFIX = "_octoplus_scratchcard_available"
 JOIN_LEDGER = f"{DOMAIN}_joins"
 
 
@@ -293,6 +296,12 @@ HAPPY_HOUR_REVIEW = timedelta(minutes=30)
 HAPPY_HOUR_SETTLE = timedelta(hours=2)
 # How far ahead free hours are scored, on a tariff priced that far out.
 HAPPY_HOUR_OUTLOOK = timedelta(days=7)
+# A wheel is spun at most this many times in a pass, then left until the
+# spins sensor has had its hourly refresh and one retry; one that failed is
+# left for longer.
+WHEEL_SPINS_PER_PASS = 10
+WHEEL_SETTLE = timedelta(minutes=90)
+WHEEL_RETRY = timedelta(hours=6)
 # How long a booking may go unlisted by the Octopus entity before it is
 # taken not to have happened.
 BOOKING_CONFIRM = timedelta(minutes=30)
@@ -1651,10 +1660,11 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return str(service).removeprefix("notify.")
 
-    async def _async_notify(self, title: str, message: str, tag: str) -> None:
+    async def _async_notify(self, title: str, message: str, tag: str) -> bool:
+        """Send an alert; whether the notify service took it."""
         service = self._notify_service()
         if service is None:
-            return
+            return False
         try:
             await self.hass.services.async_call(
                 "notify",
@@ -1666,6 +1676,8 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning(
                 "Could not send the %s alert via notify.%s: %s", tag, service, err
             )
+            return False
+        return True
 
     async def _async_notify_problems(
         self, raised: list[problems.Problem], cleared: list[str]
@@ -1725,6 +1737,9 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "declined": {},
                 "doubted": {},
                 "held": {},
+                "wheel": {},
+                "wheel_failed": set(),
+                "scratch": {},
                 "quiet_until": None,
                 "lock": asyncio.Lock(),
             },
@@ -1765,7 +1780,12 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
             ledger["warned"] = {day for day in ledger["warned"] if day >= now.date()}
             self._restore_join_memory(now, ledger)
-            for name in ("declined", "doubted"):
+            ledger["scratch"] = {
+                key: entry
+                for key, entry in ledger["scratch"].items()
+                if (joining.aware(entry[1]) or now) > now
+            }
+            for name in ("declined", "doubted", "wheel"):
                 ledger[name] = {
                     key: end for key, end in ledger[name].items() if end > now
                 }
@@ -1775,6 +1795,8 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._async_join_power_downs(now, ledger),
                 self._async_book_happy_hours(now, slots, soc, ledger),
                 self._async_review_held_hours(now, slots, soc, ledger),
+                self._async_spin_wheels(now, ledger),
+                self._async_remind_scratchcard(now, ledger),
             ):
                 try:
                     await step
@@ -1879,6 +1901,176 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     dt_util.as_local(offer.start), dt_util.as_local(offer.end)
                 )
                 await self._async_notify(title, message, f"join_{offer.code}")
+
+    def _octopus_stems(self) -> list[str]:
+        """The Octopus accounts behind the session entities chosen in options."""
+        return joining.account_stems(
+            _as_list(self.options.get(CONF_SAVING_SESSION_ENTITIES))
+            + _as_list(self.options.get(CONF_FREE_SESSION_ENTITIES))
+        )
+
+    async def _async_spin_wheels(self, now: datetime, ledger: dict[str, Any]) -> None:
+        """Use up any Wheel of Fortune spins: they are worth nothing unspun."""
+        if not self.joins_sessions or now < self._joining_from:
+            return
+        if not self._is_sociable_hour(now):
+            return  # the result goes to a phone, and the spins keep
+        if not self.hass.services.has_service(OCTOPUS_DOMAIN, SPIN_WHEEL_SERVICE):
+            return
+        answers = (
+            self.hass.services.supports_response(OCTOPUS_DOMAIN, SPIN_WHEEL_SERVICE)
+            is not SupportsResponse.NONE
+        )
+        for stem in self._octopus_stems():
+            for fuel in WHEEL_FUELS:
+                entity_id = f"sensor.{stem}_wheel_of_fortune_spins_{fuel}"
+                state = self.hass.states.get(entity_id)
+                spins = joining.spins_left(state.state) if state is not None else 0
+                if not spins:
+                    if state is not None and state.state == "0":
+                        ledger["wheel_failed"].discard(entity_id)
+                    continue
+                if entity_id in ledger["wheel"]:
+                    continue
+                await self._async_spin(
+                    entity_id,
+                    fuel,
+                    min(spins, WHEEL_SPINS_PER_PASS),
+                    answers,
+                    now,
+                    ledger,
+                )
+
+    async def _async_spin(
+        self,
+        entity_id: str,
+        fuel: str,
+        spins: int,
+        answers: bool,
+        now: datetime,
+        ledger: dict[str, Any],
+    ) -> None:
+        """Spin one wheel ``spins`` times, stopping at the first refusal.
+
+        The count is the one the sensor gave before the first spin: read
+        again between spins, a sensor slow to update would have had the
+        wheel spun until the supplier said no.
+        """
+        # Set before the first call, so a pass cut short does not leave the
+        # next one spinning against a count that has not caught up.
+        ledger["wheel"][entity_id] = now + WHEEL_SETTLE
+        prizes: list[int | None] = []
+        error: str | None = None
+        for _ in range(spins):
+            if not self._may_still_join():
+                break
+            try:
+                result = await self.hass.services.async_call(
+                    OCTOPUS_DOMAIN,
+                    SPIN_WHEEL_SERVICE,
+                    {},
+                    target={"entity_id": entity_id},
+                    blocking=True,
+                    return_response=answers,
+                )
+            except Exception as err:  # refused, unreachable: said, not raised
+                error = str(err) or type(err).__name__
+                ledger["wheel"][entity_id] = now + WHEEL_RETRY
+                break
+            prize: int | None = None
+            if answers:
+                reached, prize = joining.spin_outcome(result, entity_id)
+                if not reached:
+                    error = "the Octopus Energy integration did not confirm it"
+                    ledger["wheel"][entity_id] = now + WHEEL_RETRY
+                    break
+            prizes.append(prize)
+        if prizes:
+            self._joins.append(
+                {
+                    "at": now.isoformat(),
+                    "what": f"the {fuel} wheel",
+                    "spins": len(prizes),
+                    "prizes": prizes,
+                    "error": None,
+                }
+            )
+            title, message = alerts.wheel_alert(fuel, prizes)
+            await self._async_notify(title, message, f"wheel_{fuel}")
+        if error is None:
+            ledger["wheel_failed"].discard(entity_id)
+            return
+        _LOGGER.warning("Could not spin the %s wheel: %s", fuel, error)
+        self._joins.append(
+            {"at": now.isoformat(), "what": f"the {fuel} wheel", "error": error}
+        )
+        # Once for as long as it goes on failing: tried again every few
+        # hours, it would otherwise say so every few hours.
+        if entity_id not in ledger["wheel_failed"]:
+            ledger["wheel_failed"].add(entity_id)
+            title, message = alerts.wheel_failed_alert(fuel, error)
+            await self._async_notify(title, message, f"wheel_failed_{fuel}")
+
+    def _is_sociable_hour(self, now: datetime) -> bool:
+        return joining.sociable(dt_util.as_local(now))
+
+    async def _async_remind_scratchcard(
+        self, now: datetime, ledger: dict[str, Any]
+    ) -> None:
+        """Say when the weekly scratchcard is waiting, and again near its end.
+
+        It can only be played in the Octopus app; the Octopus Energy
+        integration reports that one is waiting and nothing more.
+        """
+        service = self._notify_service()
+        if not self.joins_sessions or service is None or now < self._joining_from:
+            return
+        told = self.settings.scratchcards_told
+        kept = {
+            key: entry
+            for key, entry in told.items()
+            if isinstance(entry, list)
+            and len(entry) == 2
+            and (joining.aware(entry[1]) or now) > now
+        }
+        for stem in self._octopus_stems():
+            state = self.hass.states.get(f"binary_sensor.{stem}{SCRATCHCARD_SUFFIX}")
+            if state is None or state.state != "on":
+                continue
+            attributes = state.attributes
+            ends = joining.aware(attributes.get("ends_at")) or (
+                dt_util.start_of_local_day(now) + timedelta(days=1)
+            )
+            card = (
+                attributes.get("session_external_reference")
+                or attributes.get("starts_at")
+                or dt_util.as_local(now).date()
+            )
+            key = f"{stem}:{card}"
+            # Shared too, by phone: a second entry on the same account and
+            # the same phone would otherwise say it all again.
+            shared = f"{service}|{key}"
+            known = kept.get(key) or ledger["scratch"].get(shared)
+            stage = joining.scratchcard_stage(now, ends, known[0] if known else None)
+            if stage is None:
+                if known is not None:
+                    kept[key] = list(known)
+                    ledger["scratch"].setdefault(shared, list(known))
+                continue
+            if stage == joining.SCRATCH_NEW and not self._is_sociable_hour(now):
+                continue  # a card that opens at midnight is news for the morning
+            title, message = alerts.scratchcard_alert(
+                dt_util.as_local(ends),
+                dt_util.as_local(now),
+                stage == joining.SCRATCH_LAST,
+            )
+            # Marked only once sent, so one that did not go is tried again.
+            if await self._async_notify(title, message, f"scratchcard_{stem}"):
+                kept[key] = [stage, ends.isoformat()]
+                ledger["scratch"][shared] = [stage, ends.isoformat()]
+        if kept != told:
+            self.settings.scratchcards_told = kept
+            self.runtime_store.async_schedule_save()
 
     def _remember(
         self, ledger: dict[str, Any], name: str, key: str, end: datetime

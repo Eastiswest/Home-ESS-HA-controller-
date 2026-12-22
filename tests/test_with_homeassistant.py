@@ -6992,6 +6992,7 @@ class TestSessionsAreJoinedForYou:
         coordinator.settings.enabled = True
         coordinator.settings.dry_run = not controlling
         coordinator._joining_from = dt_util.utcnow() - timedelta(seconds=1)
+        coordinator._is_sociable_hour = lambda _now: True
 
     def _octopus(
         self,
@@ -7734,6 +7735,250 @@ class TestSessionsAreJoinedForYou:
         await self._cycle(hass, coordinator)
         assert ledger["booked"] == {}
         assert code not in ledger["declined"]
+
+    WHEEL = "sensor.octopus_energy_a_test_wheel_of_fortune_spins_electricity"
+    SCRATCHCARD = "binary_sensor.octopus_energy_a_test_octoplus_scratchcard_available"
+
+    def _wheel(
+        self,
+        hass,
+        spins,
+        prizes=(20, None, 5),
+        fail=None,
+        updates=True,
+        answers=True,
+        empty=False,
+    ):
+        """The Octopus Energy integration's wheel: a spins sensor and the
+        action that spins it, answering per entity like the real one."""
+        from homeassistant.core import SupportsResponse
+
+        calls: list[str] = []
+        hass.states.async_set(self.WHEEL, str(spins))
+
+        async def handler(call):
+            entity_id = call.data["entity_id"]
+            entity_id = entity_id[0] if isinstance(entity_id, list) else entity_id
+            calls.append(entity_id)
+            if fail:
+                from homeassistant.exceptions import ServiceValidationError
+
+                raise ServiceValidationError(fail)
+            if updates:
+                left = int(hass.states.get(self.WHEEL).state) - 1
+                hass.states.async_set(self.WHEEL, str(left))
+            if not call.return_response:
+                return None
+            if empty:
+                return {}
+            return {entity_id: {"prize_value": prizes[(len(calls) - 1) % len(prizes)]}}
+
+        hass.services.async_register(
+            "octopus_energy",
+            "spin_wheel_of_fortune",
+            handler,
+            supports_response=(
+                SupportsResponse.OPTIONAL if answers else SupportsResponse.NONE
+            ),
+        )
+        return calls
+
+    @staticmethod
+    def _titled(sent, title):
+        return [m for m in sent if m["title"] == title]
+
+    async def test_every_spin_is_used_and_the_phone_told_what_came_back(self, hass):
+        calls = self._wheel(hass, 3)
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        await self._cycle(hass, coordinator)
+        assert calls == [self.WHEEL] * 3
+        told = self._titled(sent, "Battery: spun the Wheel of Fortune")
+        assert [m["message"] for m in told] == [
+            "Electricity wheel, 3 spins. Prize values: 20, 5."
+        ]
+        recent = coordinator.diagnostics()["joining"]["recent"]
+        assert recent[-1]["spins"] == 3 and recent[-1]["prizes"] == [20, None, 5]
+        coordinator._join_ledger()["wheel"].clear()
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 3, "spun again with none left"
+
+    async def test_the_wheel_is_left_alone_unless_asked(self, hass):
+        """Even on a pass that runs for another reason: here, a held free
+        hour being watched."""
+        calls = self._wheel(hass, 3)
+        self._phone(hass)
+        coordinator = await self._coordinator(hass)
+        self._hold_an_hour(hass)
+        await self._cycle(hass, coordinator)
+        assert coordinator._join_task is not None, "the pass did not run"
+        assert calls == []
+
+    async def test_the_wheel_is_not_spun_straight_after_start_up(self, hass):
+        """The sensor can still be showing last month's count."""
+        from homeassistant.util import dt as dt_util
+
+        calls = self._wheel(hass, 3)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        coordinator._joining_from = dt_util.utcnow() + timedelta(minutes=5)
+        await self._cycle(hass, coordinator)
+        assert calls == []
+
+    async def test_a_sensor_slow_to_update_is_not_spun_past_its_count(self, hass):
+        calls = self._wheel(hass, 2, updates=False)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 2
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 2, "spun again before the sensor caught up"
+
+    async def test_a_refused_spin_stops_there_and_is_said(self, hass):
+        calls = self._wheel(hass, 3, fail="No spins remaining")
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        await self._cycle(hass, coordinator)
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1
+        failed = self._titled(sent, "Battery: could not spin the Wheel of Fortune")
+        assert [m["message"] for m in failed] == ["Electricity wheel: No spins remaining"]
+        assert self._titled(sent, "Battery: spun the Wheel of Fortune") == []
+        # Tried again hours later, and failing still: tried, not said again.
+        coordinator._join_ledger()["wheel"].clear()
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 2
+        assert (
+            len(self._titled(sent, "Battery: could not spin the Wheel of Fortune")) == 1
+        )
+
+    async def test_the_wheel_waits_for_a_sociable_hour(self, hass):
+        """The spin is reported to a phone, and the spins keep."""
+        calls = self._wheel(hass, 2)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        coordinator._is_sociable_hour = lambda _now: False
+        await self._cycle(hass, coordinator)
+        assert calls == []
+        coordinator._is_sociable_hour = lambda _now: True
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 2
+
+    async def test_a_spin_that_reached_no_wheel_is_not_counted(self, hass):
+        calls = self._wheel(hass, 3, empty=True)
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1
+        assert self._titled(sent, "Battery: spun the Wheel of Fortune") == []
+        assert (
+            len(self._titled(sent, "Battery: could not spin the Wheel of Fortune")) == 1
+        )
+
+    async def test_a_wheel_that_gives_no_answer_is_still_spun(self, hass):
+        calls = self._wheel(hass, 2, answers=False)
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 2
+        told = self._titled(sent, "Battery: spun the Wheel of Fortune")
+        assert (
+            told[0]["message"] == "Electricity wheel, 2 spins. No prize value reported."
+        )
+
+    def _card(self, hass, hours_left, on=True):
+        from homeassistant.util import dt as dt_util
+
+        ends = dt_util.utcnow() + timedelta(hours=hours_left)
+        hass.states.async_set(
+            self.SCRATCHCARD,
+            "on" if on else "off",
+            {"ends_at": ends.isoformat(), "session_external_reference": "week-53"},
+        )
+
+    READY = "Battery: this week's scratchcard is ready"
+    WAITING = "Battery: scratchcard still waiting"
+
+    async def test_a_waiting_scratchcard_is_said_once_and_once_more_near_its_end(
+        self, hass
+    ):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._card(hass, 12)
+        await self._cycle(hass, coordinator)
+        await self._cycle(hass, coordinator)
+        assert len(self._titled(sent, self.READY)) == 1
+        assert self._titled(sent, self.WAITING) == []
+        # Kept with the settings, so a restart on the day says nothing new.
+        assert list(coordinator.settings.scratchcards_told) == [
+            "octopus_energy_a_test:week-53"
+        ]
+
+        # A restart loses the ledger, a second entry has settings of its own:
+        # either record alone is enough to say nothing twice.
+        coordinator._join_ledger()["scratch"].clear()
+        await self._cycle(hass, coordinator)
+        coordinator.settings.scratchcards_told = {}
+        await self._cycle(hass, coordinator)
+        assert len(self._titled(sent, self.READY)) == 1
+
+        self._card(hass, 3)
+        await self._cycle(hass, coordinator)
+        await self._cycle(hass, coordinator)
+        assert len(self._titled(sent, self.READY)) == 1
+        assert len(self._titled(sent, self.WAITING)) == 1
+
+    async def test_a_card_that_opens_at_midnight_is_news_for_the_morning(self, hass):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        coordinator._is_sociable_hour = lambda _now: False
+        self._card(hass, 23)
+        await self._cycle(hass, coordinator)
+        assert self._titled(sent, self.READY) == []
+        assert coordinator.settings.scratchcards_told == {}
+        coordinator._is_sociable_hour = lambda _now: True
+        await self._cycle(hass, coordinator)
+        assert len(self._titled(sent, self.READY)) == 1
+        # The last call is at eight in the evening and is not held back.
+        coordinator._is_sociable_hour = lambda _now: False
+        self._card(hass, 3)
+        await self._cycle(hass, coordinator)
+        assert len(self._titled(sent, self.WAITING)) == 1
+
+    async def test_a_reminder_that_did_not_go_is_tried_again(self, hass):
+        sent: list[dict] = []
+        broken = [True]
+
+        async def handler(call):
+            if broken[0]:
+                raise RuntimeError("phone not registered")
+            sent.append(dict(call.data))
+
+        hass.services.async_register("notify", self.PHONE, handler)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._card(hass, 12)
+        await self._cycle(hass, coordinator)
+        assert sent == [] and coordinator.settings.scratchcards_told == {}
+        broken[0] = False
+        await self._cycle(hass, coordinator)
+        assert len(self._titled(sent, self.READY)) == 1
+
+    async def test_a_scratched_card_and_a_switch_left_off_say_nothing(self, hass):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._card(hass, 12, on=False)
+        await self._cycle(hass, coordinator)
+        assert self._titled(sent, self.READY) == []
+
+        hass.config_entries.async_update_entry(
+            coordinator.entry,
+            options={**coordinator.entry.options, "auto_join_sessions": False},
+        )
+        await hass.async_block_till_done()
+        coordinator = hass.data[DOMAIN][coordinator.entry.entry_id]
+        self._arm(coordinator)
+        self._card(hass, 12)
+        self._hold_an_hour(hass)  # so the pass runs with the switch off
+        await self._cycle(hass, coordinator)
+        assert coordinator._join_task is not None, "the pass did not run"
+        assert self._titled(sent, self.READY) == []
 
     async def test_a_day_filling_up_out_of_view_is_said_once_and_not_booked(self, hass):
         calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
