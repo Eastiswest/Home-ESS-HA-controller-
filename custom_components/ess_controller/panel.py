@@ -162,6 +162,20 @@ def _notify(hass: HomeAssistant, title: str, message: str) -> None:
         _LOGGER.debug("Could not raise a notification", exc_info=True)
 
 
+def _clear_notice(hass: HomeAssistant) -> None:
+    """Take down our notification once it no longer says anything true.
+
+    A quiet, successful install means whatever was up there is stale: an
+    earlier "could not be added", or a welcome nobody dismissed.
+    """
+    try:
+        from homeassistant.components import persistent_notification
+
+        persistent_notification.async_dismiss(hass, NOTIFICATION_ID)
+    except Exception:  # pragma: no cover - notifications are best effort
+        _LOGGER.debug("Could not clear the notification", exc_info=True)
+
+
 def _dashboard_item(entry: ConfigEntry) -> dict[str, Any]:
     """The dashboard descriptor Lovelace's storage class expects.
 
@@ -298,7 +312,11 @@ async def _async_install_yaml(
 
 
 async def async_install(
-    hass: HomeAssistant, entry: ConfigEntry, *, reseed: bool = False
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    *,
+    reseed: bool = False,
+    announce: bool = True,
 ) -> str:
     """Register the dashboard, seeding its configuration if it has none.
 
@@ -308,6 +326,11 @@ async def async_install(
 
     Safe to call on every setup: the panel registration is in-memory and has to
     be repeated, which is what ``update=True`` is for.
+
+    ``announce`` is for the first time and for when somebody asked. The panel
+    is registered again on every restart, and saying "it is in your sidebar"
+    each time was a notification to dismiss after every update. A failure is
+    said regardless.
     """
     config = build_for_entry(hass, entry)
     lovelace = hass.data.get(LOVELACE_DOMAIN)
@@ -388,15 +411,18 @@ async def async_install(
             )
             return "failed"
 
-        _notify(
-            hass,
-            "ESS Controller dashboard",
-            "**ESS Controller** is in your sidebar, served from "
-            f"`{path}`.\n\nEditing it in the UI is not possible in this mode -- "
-            "edit that file instead, or use the "
-            "`ess_controller.generate_dashboard` action to get the configuration "
-            "for a dashboard of your own.",
-        )
+        if announce:
+            _notify(
+                hass,
+                "ESS Controller dashboard",
+                "**ESS Controller** is in your sidebar, served from "
+                f"`{path}`.\n\nEditing it in the UI is not possible in this mode -- "
+                "edit that file instead, or use the "
+                "`ess_controller.generate_dashboard` action to get the configuration "
+                "for a dashboard of your own.",
+            )
+        else:
+            _clear_notice(hass)
         return "installed_yaml"
 
     if waiting:
@@ -411,15 +437,18 @@ async def async_install(
         DASHBOARD_URL_PATH,
         len(config["views"]),
     )
-    _notify(
-        hass,
-        "ESS Controller dashboard",
-        f"**ESS Controller** is in your sidebar with {len(config['views'])} "
-        "views. It is an ordinary dashboard now -- rearrange it however you "
-        "like and the changes are kept.\n\nIf you cannot see it, reload the "
-        "page. To remove it, turn off *Add a dashboard to the sidebar* in the "
-        "integration's options.",
-    )
+    if announce:
+        _notify(
+            hass,
+            "ESS Controller dashboard",
+            f"**ESS Controller** is in your sidebar with {len(config['views'])} "
+            "views. It is an ordinary dashboard now -- rearrange it however you "
+            "like and the changes are kept.\n\nIf you cannot see it, reload the "
+            "page. To remove it, turn off *Add a dashboard to the sidebar* in the "
+            "integration's options.",
+        )
+    else:
+        _clear_notice(hass)
     return "installed"
 
 

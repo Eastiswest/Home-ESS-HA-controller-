@@ -582,6 +582,67 @@ class TestDashboardInstall:
         _entry, outcome = await self._install(hass)
         assert outcome == "installed"
 
+    @staticmethod
+    def _watch_notices(monkeypatch):
+        from custom_components.ess_controller import panel
+
+        raised: list[str] = []
+        cleared: list[bool] = []
+        monkeypatch.setattr(
+            panel, "_notify", lambda _hass, _title, message: raised.append(message)
+        )
+        monkeypatch.setattr(panel, "_clear_notice", lambda _hass: cleared.append(True))
+        return raised, cleared
+
+    async def test_the_welcome_is_said_once_not_on_every_restart(self, hass, monkeypatch):
+        """The panel has to be registered again after each restart. Announcing
+        it each time left a notification to dismiss after every update."""
+        from custom_components.ess_controller import _async_schedule_dashboard
+
+        entry, _ = await self._install(hass)
+        coordinator = hass.data[DOMAIN][entry.entry_id]
+        raised, cleared = self._watch_notices(monkeypatch)
+
+        coordinator.settings.dashboard_created = False
+        _async_schedule_dashboard(hass, entry, coordinator)
+        await hass.async_block_till_done()
+        assert len(raised) == 1 and "in your sidebar" in raised[0]
+        assert coordinator.settings.dashboard_created is True
+
+        # Every later start: registered again, nothing said, and anything
+        # stale taken down.
+        _async_schedule_dashboard(hass, entry, coordinator)
+        await hass.async_block_till_done()
+        assert len(raised) == 1
+        assert cleared == [True]
+
+    async def test_asking_for_the_dashboard_still_says_it_is_there(
+        self, hass, monkeypatch
+    ):
+        from custom_components.ess_controller.panel import async_install
+
+        entry, _ = await self._install(hass)
+        raised, _cleared = self._watch_notices(monkeypatch)
+        assert await async_install(hass, entry, reseed=True) == "installed"
+        assert len(raised) == 1
+
+    async def test_a_failure_is_said_however_many_times_it_has_started(
+        self, hass, monkeypatch
+    ):
+        from homeassistant.components.lovelace.const import LOVELACE_DATA
+        from homeassistant.setup import async_setup_component
+
+        from custom_components.ess_controller.panel import async_install
+
+        await async_setup_component(hass, DOMAIN, {})
+        await _complete_flow(hass)
+        entry = hass.config_entries.async_entries(DOMAIN)[0]
+        await hass.async_block_till_done()
+        hass.data.pop(LOVELACE_DATA, None)
+        raised, _cleared = self._watch_notices(monkeypatch)
+        assert await async_install(hass, entry, announce=False) == "unsupported"
+        assert len(raised) == 1 and "could not be added" in raised[0]
+
     async def test_panel_appears_in_the_sidebar(self, hass):
         """The actual complaint: nothing in the navigation panel."""
         from homeassistant.components import frontend

@@ -189,7 +189,9 @@ def _async_schedule_dashboard(
 
         attempts += 1
         try:
-            outcome = await async_install(hass, entry)
+            outcome = await async_install(
+                hass, entry, announce=not coordinator.settings.dashboard_created
+            )
         except Exception:
             _LOGGER.exception("Unexpected failure registering the dashboard")
             return
