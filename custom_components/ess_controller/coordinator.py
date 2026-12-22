@@ -26,7 +26,8 @@ from functools import partial
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, SupportsResponse, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import (
     async_call_later,
@@ -268,6 +269,22 @@ JOIN_POWER_DOWN_SERVICES = (
 JOIN_HAPPY_HOUR_SERVICE = "join_octoplus_weekend_happy_hour_event"
 POWER_UP_EVENTS_SUFFIX = "_octoplus_power_up_events"
 JOIN_LEDGER = f"{DOMAIN}_joins"
+
+
+def _join_succeeded(result: Any) -> bool:
+    """Whether a join action's answer says it went through.
+
+    An entity action answers per entity; a plain one answers directly.
+    """
+    if not isinstance(result, dict):
+        return False
+    if result.get("success"):
+        return True
+    return any(
+        isinstance(answer, dict) and answer.get("success") for answer in result.values()
+    )
+
+
 # How long a session code is left alone after a join was tried.
 JOIN_RETRY = timedelta(hours=1)
 # How often the free hours on offer are scored again when none was booked,
@@ -376,7 +393,10 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._window_aim: tuple[datetime, float] | None = None
         # Joining sessions runs beside the control loop, one pass at a time.
         self._join_task: Any = None
+        self._joining_stopped = False
         self._joining_from = dt_util.utcnow() + JOIN_STARTUP_PAUSE
+        # Why the last look at the free hours booked nothing, for diagnostics.
+        self._join_note = ""
         self._joins: deque[dict[str, Any]] = deque(maxlen=20)
         self._writes_day: Any = None
         self._writes_by_role: dict[str, int] = {}
@@ -1701,9 +1721,17 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if self._join_task is not None and not self._join_task.done():
             return
-        self._join_task = self.hass.async_create_task(
-            self._async_join_sessions(now, list(slots), soc)
+        # Tied to the entry, so unloading it stops the pass; started loose it
+        # went on to send its next booking from a coordinator already gone.
+        self._join_task = self.entry.async_create_background_task(
+            self.hass,
+            self._async_join_sessions(now, list(slots), soc),
+            name=f"{DOMAIN} session joining",
         )
+
+    def _may_still_join(self) -> bool:
+        """Asked before every call: the option can be switched off mid-pass."""
+        return not self._joining_stopped and self.joins_sessions
 
     async def _async_join_sessions(
         self, now: datetime, slots: list[Any], soc: float
@@ -1716,6 +1744,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ledger["booked"] = {
                 code: hour for code, hour in ledger["booked"].items() if hour["end"] > now
             }
+            ledger["warned"] = {day for day in ledger["warned"] if day >= now.date()}
             # Each on its own: one entity publishing something unreadable
             # must not stop the other scheme being joined.
             for step in (
@@ -1752,16 +1781,32 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Call the Octopus Energy integration's join action; the error, or None."""
         ledger["retry"][offer.code] = now + JOIN_RETRY
         error: str | None = None
+        # Asked for its answer wherever it gives one. Judged on the absence
+        # of an exception alone, a call that reached no entity came back
+        # empty, counted as a booking and was planned as a free hour.
+        answers = (
+            self.hass.services.supports_response(OCTOPUS_DOMAIN, service)
+            is not SupportsResponse.NONE
+        )
         try:
-            await self.hass.services.async_call(
+            result = await self.hass.services.async_call(
                 OCTOPUS_DOMAIN,
                 service,
                 {"event_code": offer.code},
                 target={"entity_id": offer.entity_id},
                 blocking=True,
+                return_response=answers,
             )
-        except Exception as err:  # refused, full, gone: said, not raised
+            if answers and not _join_succeeded(result):
+                error = "the Octopus Energy integration did not confirm it"
+        except ServiceValidationError as err:
+            # The supplier said no, and will say no again: left alone until
+            # the session itself has gone.
             error = str(err) or type(err).__name__
+            ledger["retry"][offer.code] = max(offer.start, now + JOIN_RETRY)
+        except Exception as err:  # unreachable, timed out: said, not raised
+            error = str(err) or type(err).__name__
+        if error is not None:
             _LOGGER.warning("Could not join %s %s: %s", what, offer.code, error)
         self._joins.append(
             {
@@ -1799,6 +1844,8 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for offer in offers:
             if offer.code in ledger["retry"]:
                 continue
+            if not self._may_still_join():
+                return
             what = "a Power Down session"
             if await self._async_join(service, offer, now, what, ledger) is None:
                 title, message = alerts.joined_alert(
@@ -1839,10 +1886,11 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for session in self.sessions
             if session.kind == KIND_FREE_ELECTRICITY and session.end > now
         ]
+        mine = set(_as_list(self.options.get(CONF_FREE_SESSION_ENTITIES)))
         held.extend(
             (hour["start"], hour["end"])
             for hour in ledger["booked"].values()
-            if hour["end"] > now
+            if hour["end"] > now and hour["entity_id"] in mine
         )
         return held
 
@@ -1851,6 +1899,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         """Spend tokens on the free hours the plan values most."""
         if not self.hass.services.has_service(OCTOPUS_DOMAIN, JOIN_HAPPY_HOUR_SERVICE):
+            self._join_note = "the Octopus Energy integration has no happy hour action"
             return
         # An hour is valued by the charging the plan would do in it, so it is
         # only bought while the plan is the thing driving the inverter.
@@ -1860,14 +1909,22 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and self.override is None
             and self.battery.valid
         ):
+            self._join_note = "the plan is not driving the inverter"
             return
         # After a restart the Octopus entities may still be showing what they
         # showed before it, bookings and all.
         if now < self._joining_from:
+            self._join_note = "waiting a few minutes after start-up"
             return
         offers = self._offers(CONF_FREE_SESSION_ENTITIES)
         tokens = self._happy_hour_tokens()
-        if not offers or not tokens:
+        if not offers:
+            self._join_note = "no free hours on offer"
+            return
+        if not tokens:
+            self._join_note = (
+                "no tokens" if tokens == 0 else "the token balance could not be read"
+            )
             return
         held = self._held_free_hours(now, ledger)
         for day, seen_at in joining.filling_days(slots, offers, now, held):
@@ -1896,8 +1953,13 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 skip=frozenset(ledger["retry"]) | frozenset(ledger["booked"]),
             )
         )
+        self._join_note = (
+            "" if bookings else "no hour in view was worth its tokens on the forecast"
+        )
         for booking in bookings:
             offer = booking.offer
+            if not self._may_still_join():
+                return
             # Booked or refused, the balance and the entities are now behind
             # what has happened; nothing more is decided until they catch up.
             ledger["quiet_until"] = now + HAPPY_HOUR_SETTLE
@@ -1909,6 +1971,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "start": offer.start,
                 "end": offer.end,
                 "tokens": offer.token_cost,
+                "entity_id": offer.entity_id,
             }
             title, message = alerts.booked_alert(
                 dt_util.as_local(offer.start),
@@ -2940,8 +3003,9 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         listed = {
             (s.start, s.end) for s in self.sessions if s.kind == KIND_FREE_ELECTRICITY
         }
+        mine = set(_as_list(options.get(CONF_FREE_SESSION_ENTITIES)))
         for hour in ledger["booked"].values() if ledger else ():
-            if (hour["start"], hour["end"]) not in listed:
+            if hour["entity_id"] in mine and (hour["start"], hour["end"]) not in listed:
                 self.sessions.append(
                     SessionEvent(
                         start=hour["start"],
@@ -3813,6 +3877,9 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_shutdown(self) -> None:
         self._cancel_override_timer()
+        self._joining_stopped = True
+        if self._join_task is not None and not self._join_task.done():
+            self._join_task.cancel()
         await super().async_shutdown()
 
     async def async_clear_override(self) -> None:
@@ -4185,7 +4252,12 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "error": self._plan_error,
             "effective_min_soc": self.effective_min_soc,
             "sessions": [s.as_dict() for s in self.sessions],
-            "joining": {"enabled": self.joins_sessions, "recent": list(self._joins)},
+            "joining": {
+                "enabled": self.joins_sessions,
+                "tokens": self._happy_hour_tokens(),
+                "note": self._join_note,
+                "recent": list(self._joins),
+            },
             "adjustments": (
                 self.adjustment_result.as_dict() if self.adjustment_result else {}
             ),

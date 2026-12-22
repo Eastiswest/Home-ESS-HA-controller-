@@ -167,7 +167,7 @@
           "saving_session_entities": "The events or binary sensors carrying session windows, e.g. the Octopus Energy integration's Octoplus saving session entities.",
           "saving_session_rate": "Used only when the supplier does not publish a rate for the session. Historic Demand Flexibility rates have been well above 100p/kWh.",
           "only_joined_sessions": "Strongly recommended. Discharging hard for a session you have not opted into earns nothing.",
-          "auto_join_sessions": "Joins every Power Down session on offer, and spends your happy hour tokens on the free hours the plan values most. Needs the Octopus Energy integration's power down and power up event entities chosen above; each join is sent to your phone if alerts are set up.",
+          "auto_join_sessions": "Joins every Power Down session on offer, and spends your happy hour tokens on the free hours the plan values most. Free hours are only booked while Inverter control is on and the strategy is automatic, because an hour is valued by the charging the plan would do in it. Needs the Octopus Energy integration's power down and power up event entities chosen above; each join is sent to your phone if alerts are set up.",
           "free_session_entities": "The Octopus Energy integration's Octoplus power up events entity, which is disabled until you enable it. Only hours you hold are planned as free; hours merely on offer are not."
         }
       },
@@ -431,7 +431,7 @@
           "saving_session_entities": "The events or binary sensors carrying session windows, e.g. the Octopus Energy integration's Octoplus saving session entities.",
           "saving_session_rate": "Used only when the supplier does not publish a rate for the session. Historic Demand Flexibility rates have been well above 100p/kWh.",
           "only_joined_sessions": "Strongly recommended. Discharging hard for a session you have not opted into earns nothing.",
-          "auto_join_sessions": "Joins every Power Down session on offer, and spends your happy hour tokens on the free hours the plan values most. Needs the Octopus Energy integration's power down and power up event entities chosen above; each join is sent to your phone if alerts are set up.",
+          "auto_join_sessions": "Joins every Power Down session on offer, and spends your happy hour tokens on the free hours the plan values most. Free hours are only booked while Inverter control is on and the strategy is automatic, because an hour is valued by the charging the plan would do in it. Needs the Octopus Energy integration's power down and power up event entities chosen above; each join is sent to your phone if alerts are set up.",
           "free_session_entities": "The Octopus Energy integration's Octoplus power up events entity, which is disabled until you enable it. Only hours you hold are planned as free; hours merely on offer are not."
         }
       },
