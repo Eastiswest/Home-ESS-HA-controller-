@@ -235,7 +235,7 @@ from .stall import STALL_CYCLES, StallReading, stalled
 from .tariff import agile_predict
 from .tariff.base import PriceSeries, refill_price_from_outlook
 from .tariff.factory import build_provider
-from .tariff.fixed import TimeOfUseTariffProvider
+from .tariff.fixed import FixedTariffProvider, TimeOfUseTariffProvider
 from .tariff.octopus import OctopusApiError, product_in_tariff_code
 
 _LOGGER = logging.getLogger(__name__)
@@ -291,6 +291,8 @@ JOIN_RETRY = timedelta(hours=1)
 # and how long nothing more is booked after one was, or was refused.
 HAPPY_HOUR_REVIEW = timedelta(minutes=30)
 HAPPY_HOUR_SETTLE = timedelta(hours=2)
+# How far ahead free hours are scored, on a tariff priced that far out.
+HAPPY_HOUR_OUTLOOK = timedelta(days=7)
 # No tokens are spent this soon after start-up.
 JOIN_STARTUP_PAUSE = timedelta(minutes=10)
 
@@ -1876,6 +1878,53 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
         return None
 
+    async def _async_outlook_slots(self, slots: list[Any], until: datetime) -> list[Any]:
+        """The plan's horizon carried on to ``until``, for scoring free hours
+        on days the plan itself does not reach.
+
+        Free hours are booked up days ahead, so waiting for a day to come
+        into the plan's own view meant choosing from what was left. Only on
+        a tariff whose prices are known that far out: a schedule or a flat
+        rate. The forecast thins with distance, which is why this is used to
+        choose between hours and never to drive the inverter.
+        """
+        provider = self._import_provider
+        if (
+            not slots
+            or until <= slots[-1].end
+            or not isinstance(provider, (TimeOfUseTariffProvider, FixedTariffProvider))
+        ):
+            return slots
+        start = slots[-1].end
+        prices = await provider.async_fetch(start, until)
+        boundaries = slot_boundaries(start, until)
+        if not boundaries:
+            return slots
+        sun, demand, uplift, day_uplift, trim, sun_ratio = self._forecast_for(boundaries)
+        extra: list[Any] = []
+        for index, (begin, end) in enumerate(boundaries):
+            price = prices.price_at(begin)
+            if price is None:
+                break
+            extra.append(
+                HorizonSlot(
+                    start=begin,
+                    end=end,
+                    import_price=price,
+                    export_price=slots[-1].export_price,
+                    pv_kwh=sun[index].kwh * sun_ratio,
+                    load_kwh=max(
+                        demand[index].kwh
+                        + uplift[index]
+                        + day_uplift[index]
+                        - trim[index],
+                        0.0,
+                    ),
+                    price_is_forecast=True,
+                )
+            )
+        return [*slots, *extra]
+
     def _held_free_hours(
         self, now: datetime, ledger: dict[str, Any]
     ) -> list[tuple[datetime, datetime]]:
@@ -1927,6 +1976,15 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
         held = self._held_free_hours(now, ledger)
+        priced = [offer for offer in joining.joinable(offers, now) if offer.token_cost]
+        if priced:
+            slots = await self._async_outlook_slots(
+                slots,
+                min(
+                    max(offer.end for offer in priced) + joining.VIEW_BEYOND,
+                    now + HAPPY_HOUR_OUTLOOK,
+                ),
+            )
         for day, seen_at in joining.filling_days(slots, offers, now, held):
             if day in ledger["warned"]:
                 continue
@@ -2747,62 +2805,14 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             export_series.merge(future)
         return {"used": len(future)}
 
-    async def _async_build_horizon(
-        self, now: datetime
-    ) -> tuple[list[HorizonSlot], str | None]:
-        """Assemble the priced, forecast horizon the optimiser will plan over."""
-        horizon_end = now + timedelta(hours=self.horizon_hours)
-        self._horizon_end = horizon_end
+    def _forecast_for(
+        self, boundaries: list[tuple[datetime, datetime]]
+    ) -> tuple[list[Any], list[Any], list[float], list[float], list[float], float]:
+        """Sun and load for each of ``boundaries``, with the hedges on the load.
 
-        import_series = PriceSeries()
-        export_series = PriceSeries()
-        note: str | None = None
-
-        if self._import_provider is not None:
-            import_series = await self._import_provider.async_fetch(now, horizon_end)
-        if self._export_provider is not None:
-            export_series = await self._export_provider.async_fetch(now, horizon_end)
-
-        if not import_series:
-            return [], "import tariff returned no prices"
-
-        # Agile publishes tomorrow's prices around 16:00, so for most of the day
-        # the horizon runs past known data. Two ways to fill the tail, best
-        # first: AgilePredict's model, then persistence for whatever it does not
-        # reach. Both are flagged so the UI can show where certainty ends.
-        predicted = await self._async_apply_price_forecast(
-            import_series, export_series, now, horizon_end
-        )
-        extended = import_series.extend_by_persistence(horizon_end, now)
-        parts = []
-        if predicted:
-            parts.append(f"{predicted} slots predicted")
-        if extended:
-            parts.append(f"{extended} slots extrapolated")
-        if parts:
-            note = ", ".join(parts)
-        export_series.extend_by_persistence(horizon_end, now)
-
-        # Keep the real tariff before incentives so the UI can show both.
-        self._raw_import_prices = import_series
-
-        adjustments = self._session_adjustments()
-        self.adjustment_result = apply_adjustments(
-            import_series, export_series, adjustments
-        )
-        import_series = self.adjustment_result.import_series
-        export_series = self.adjustment_result.export_series
-        if self.adjustment_result.applied:
-            reasons = ", ".join(a.reason for a in self.adjustment_result.applied)
-            note = f"{note + '; ' if note else ''}{reasons}"
-
-        self._import_prices = import_series
-        self._export_prices = export_series
-
-        boundaries = slot_boundaries(now, horizon_end)
-        if not boundaries:
-            return [], "empty horizon"
-
+        Reads the models and the log and changes nothing, so it serves both
+        the plan's own horizon and a longer look ahead.
+        """
         solar = SolarForecaster(
             self.learning_store.model,
             peak_power_kw=float(
@@ -2885,6 +2895,73 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # thirty-day bias of zero is weather, not a model fault, and the
         # learned correction is too slow to follow it.
         sun_ratio = self.solar_shortfall_ratio()
+
+        return solar_predictions, load_predictions, uplift, day_uplift, trim, sun_ratio
+
+    async def _async_build_horizon(
+        self, now: datetime
+    ) -> tuple[list[HorizonSlot], str | None]:
+        """Assemble the priced, forecast horizon the optimiser will plan over."""
+        horizon_end = now + timedelta(hours=self.horizon_hours)
+        self._horizon_end = horizon_end
+
+        import_series = PriceSeries()
+        export_series = PriceSeries()
+        note: str | None = None
+
+        if self._import_provider is not None:
+            import_series = await self._import_provider.async_fetch(now, horizon_end)
+        if self._export_provider is not None:
+            export_series = await self._export_provider.async_fetch(now, horizon_end)
+
+        if not import_series:
+            return [], "import tariff returned no prices"
+
+        # Agile publishes tomorrow's prices around 16:00, so for most of the day
+        # the horizon runs past known data. Two ways to fill the tail, best
+        # first: AgilePredict's model, then persistence for whatever it does not
+        # reach. Both are flagged so the UI can show where certainty ends.
+        predicted = await self._async_apply_price_forecast(
+            import_series, export_series, now, horizon_end
+        )
+        extended = import_series.extend_by_persistence(horizon_end, now)
+        parts = []
+        if predicted:
+            parts.append(f"{predicted} slots predicted")
+        if extended:
+            parts.append(f"{extended} slots extrapolated")
+        if parts:
+            note = ", ".join(parts)
+        export_series.extend_by_persistence(horizon_end, now)
+
+        # Keep the real tariff before incentives so the UI can show both.
+        self._raw_import_prices = import_series
+
+        adjustments = self._session_adjustments()
+        self.adjustment_result = apply_adjustments(
+            import_series, export_series, adjustments
+        )
+        import_series = self.adjustment_result.import_series
+        export_series = self.adjustment_result.export_series
+        if self.adjustment_result.applied:
+            reasons = ", ".join(a.reason for a in self.adjustment_result.applied)
+            note = f"{note + '; ' if note else ''}{reasons}"
+
+        self._import_prices = import_series
+        self._export_prices = export_series
+
+        boundaries = slot_boundaries(now, horizon_end)
+        if not boundaries:
+            return [], "empty horizon"
+
+        (
+            solar_predictions,
+            load_predictions,
+            uplift,
+            day_uplift,
+            trim,
+            sun_ratio,
+        ) = self._forecast_for(boundaries)
 
         slots: list[HorizonSlot] = []
         for index, ((start, end), sun, demand) in enumerate(

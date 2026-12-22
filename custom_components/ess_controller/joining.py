@@ -50,9 +50,11 @@ MIN_VALUE_PER_TOKEN = 10.0
 DEAR_HOUR_SHARE = 0.5
 
 # Hours whose saving per token is within this share of the best are treated
-# as equal, and the latest taken. Differences that small are the optimiser's
-# level grid, not the hours.
-TIE_SHARE = 0.10
+# as equal, and the latest in the day taken, on the soonest day. Differences
+# that small are the forecast and the optimiser's level grid, not the hours;
+# and an afternoon hour is worth its score whatever the morning did, where a
+# morning one counts on the night before having stopped short for it.
+TIE_SHARE = 0.15
 TIE_FLOOR = 1.0
 
 # A booking needs this long before the hour starts to be sure of landing.
@@ -271,7 +273,7 @@ def choose_happy_hours(
         level = top - max(TIE_FLOOR, TIE_SHARE * abs(top))
         _, value, offer = max(
             (entry for entry in scored if entry[0] >= level),
-            key=lambda entry: entry[2].start,
+            key=lambda entry: (entry[2].start.time(), -entry[2].start.toordinal()),
         )
         chosen.append(Booking(offer, value, "best saving per token on the forecast"))
         remaining -= offer.token_cost

@@ -7330,12 +7330,59 @@ class TestSessionsAreJoinedForYou:
         await self._cycle(hass, coordinator)
         assert "could not be read" in coordinator.diagnostics()["joining"]["note"]
 
+    async def test_hours_days_ahead_are_scored_and_booked_before_they_go(self, hass):
+        """Free hours book up well ahead. Waiting for a day to come into the
+        plan's own day and a half meant choosing from what was left, so on a
+        schedule the forecast is carried on to the day on offer."""
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="2", cost=2, hours=(96, 97, 98, 99))
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1, coordinator.diagnostics()["joining"]
+        assert [m["title"] for m in sent] == ["Battery: booked a free hour"]
+        # The plan itself still ends where it always did.
+        reach = coordinator.plan.slots[-1].end - coordinator.plan.slots[0].start
+        assert reach <= timedelta(hours=37)
+
+    async def test_the_longer_look_ahead_follows_the_schedule_and_changes_nothing(
+        self, hass
+    ):
+        from homeassistant.util import dt as dt_util
+
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        await coordinator.async_refresh()
+        now = dt_util.utcnow()
+        slots, _ = await coordinator._async_build_horizon(now)
+        before = (
+            coordinator._horizon_end,
+            dict(coordinator._diagnostics),
+            len(coordinator._import_prices.slots),
+        )
+        until = slots[-1].end + timedelta(days=3)
+        longer = await coordinator._async_outlook_slots(slots, until)
+        assert longer[: len(slots)] == slots
+        assert longer[-1].end >= until - timedelta(minutes=30)
+        for earlier, later in pairwise(longer):
+            assert later.start == earlier.end
+        extra = longer[len(slots) :]
+        assert {s.import_price for s in extra} == {9.5, 33.56}
+        assert all(s.load_kwh > 0 for s in extra)
+        assert before == (
+            coordinator._horizon_end,
+            dict(coordinator._diagnostics),
+            len(coordinator._import_prices.slots),
+        ), "the look ahead touched the plan's own state"
+        # Nothing to carry on with where the prices that far out are not known.
+        coordinator._import_provider = object()
+        assert await coordinator._async_outlook_slots(slots, until) is slots
+
     async def test_a_day_filling_up_out_of_view_is_said_once_and_not_booked(self, hass):
         calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
         sent = self._phone(hass)
         coordinator = await self._coordinator(hass, auto_join_sessions=True)
         offers = []
-        for index, ahead in enumerate((120, 121, 122, 123)):
+        for index, ahead in enumerate((240, 241, 242, 243)):  # past any outlook
             start, end = self._hour(ahead)
             offers.append(
                 {

@@ -356,6 +356,39 @@ class TestChoosingTheFreeHours:
         assert len(chosen) == 1
         assert chosen[0].offer.start.hour == 15
 
+    def test_equal_hours_on_two_days_go_to_the_sooner_day_s_afternoon(self):
+        """With a made-up cost every hour saves the same. Later in the day is
+        the safer hour; the sooner day is the one that cannot be lost."""
+        saturday = christmas()
+        sunday = [
+            Offer(
+                f"S{o.code}",
+                o.start + timedelta(days=1),
+                o.end + timedelta(days=1),
+                2,
+                "AVAILABLE",
+            )
+            for o in saturday
+        ]
+
+        def cost_of(candidate):
+            return 100.0 - 10.0 * min(
+                sum(1 for s in candidate if s.import_price == 0.0), 2
+            )
+
+        chosen = choose_happy_hours(
+            slots(count=144),
+            20.0,
+            battery(),
+            grid(),
+            OptimiserSettings(fill_price=NIGHT, refill_price=NIGHT),
+            saturday + sunday,
+            2,
+            START,
+            cost_of=cost_of,
+        )
+        assert [b.offer.code for b in chosen] == ["EVENT_15"]
+
     def test_a_mild_day_does_not_take_the_tokens_while_another_is_still_to_come(self):
         """Saturday's hours only displace night-rate energy. With Sunday on
         offer and not yet in view, the tokens wait for a day that may need
