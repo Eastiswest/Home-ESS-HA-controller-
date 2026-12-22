@@ -235,6 +235,38 @@ class TestSessionParsing:
         assert len(events) == 1
         assert events[0].kind == KIND_FREE_ELECTRICITY
 
+    def test_a_bookable_hour_is_not_a_free_hour(self):
+        """The Octopus power up entity lists the happy hours on offer beside
+        the ones booked. Read together, all eight Christmas Day slots were
+        free and the plan charged through them at the day rate."""
+        attributes = {
+            "events": [
+                {"start": "2026-12-25T15:00:00+00:00", "end": "2026-12-25T16:00:00+00:00"}
+            ],
+            "available_events": [
+                {
+                    "start": f"2026-12-25T{hour:02d}:00:00+00:00",
+                    "end": f"2026-12-25T{hour + 1:02d}:00:00+00:00",
+                    "token_cost": 2,
+                }
+                for hour in range(8, 15)
+            ],
+        }
+        events = parse_session_events(attributes, KIND_FREE_ELECTRICITY)
+        assert [(e.start.hour, e.source) for e in events] == [(15, "events")]
+        adjustments = adjustments_from_sessions(events)
+        assert len(adjustments) == 1
+        assert adjustments[0].import_override == 0.0
+
+    def test_a_saving_session_on_offer_is_still_read(self):
+        """Not joined, so not acted on, but still shown as coming."""
+        attributes = {
+            "available_events": [
+                {"start": "2026-01-15T17:30:00+00:00", "end": "2026-01-15T18:30:00+00:00"}
+            ]
+        }
+        assert len(parse_session_events(attributes, KIND_SAVING_SESSION)) == 1
+
     def test_explicit_joined_flag_respected(self):
         attributes = {
             "events": [

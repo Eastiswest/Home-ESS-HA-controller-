@@ -209,6 +209,9 @@ EVENT_LIST_ATTRIBUTES: tuple[str, ...] = (
     "sessions",
     "upcoming_events",
 )
+# Events on offer and not yet taken up. For a Saving Session that is one not
+# joined; for free electricity it is a bookable hour that costs tokens.
+BOOKABLE_ATTRIBUTE = "available_events"
 EVENT_START_KEYS: tuple[str, ...] = ("start", "start_at", "valid_from", "from")
 EVENT_END_KEYS: tuple[str, ...] = ("end", "end_at", "valid_to", "to")
 # Rewards may be published in OctoPoints per kWh or already in pence.
@@ -257,6 +260,11 @@ def parse_session_events(
         return events
 
     for name in EVENT_LIST_ATTRIBUTES:
+        if kind == KIND_FREE_ELECTRICITY and name == BOOKABLE_ATTRIBUTE:
+            # An hour that could be booked is not an hour that is free. Read
+            # as one, every unbooked happy hour on offer was planned at 0p
+            # and charged through at the day rate.
+            continue
         raw = attributes.get(name)
         if not isinstance(raw, list):
             continue
