@@ -1761,6 +1761,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 code: hour for code, hour in ledger["booked"].items() if hour["end"] > now
             }
             ledger["warned"] = {day for day in ledger["warned"] if day >= now.date()}
+            self._restore_join_memory(now, ledger)
             for name in ("declined", "doubted"):
                 ledger[name] = {
                     key: end for key, end in ledger[name].items() if end > now
@@ -1875,6 +1876,30 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     dt_util.as_local(offer.start), dt_util.as_local(offer.end)
                 )
                 await self._async_notify(title, message, f"join_{offer.code}")
+
+    def _remember(
+        self, ledger: dict[str, Any], name: str, key: str, end: datetime
+    ) -> None:
+        """Record in the ledger and with the settings, which outlive a restart."""
+        ledger[name][key] = end
+        self.settings.join_memory.setdefault(name, {})[key] = end.isoformat()
+        self.runtime_store.async_schedule_save()
+
+    def _restore_join_memory(self, now: datetime, ledger: dict[str, Any]) -> None:
+        """Put back what a restart took from the ledger, and drop what is over."""
+        memory = self.settings.join_memory
+        kept: dict[str, dict[str, str]] = {}
+        for name in ("declined", "doubted"):
+            entries = memory.get(name)
+            for key, moment in (entries if isinstance(entries, dict) else {}).items():
+                end = joining.aware(moment)
+                if end is None or end <= now:
+                    continue
+                ledger[name].setdefault(key, end)
+                kept.setdefault(name, {})[key] = moment
+        if kept != memory:
+            self.settings.join_memory = kept
+            self.runtime_store.async_schedule_save()
 
     def _happy_hour_tokens(self) -> int | None:
         """The token balance, from the sensor beside the power up events entity."""
@@ -2135,7 +2160,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             doubts[key] = ledger["doubts"].get(key, 0) + 1
             if doubts[key] < HELD_DOUBT_LOOKS:
                 continue
-            ledger["doubted"][key] = session.end
+            self._remember(ledger, "doubted", key, session.end)
             title, message = alerts.held_doubt_alert(
                 dt_util.as_local(session.start), dt_util.as_local(session.end), reason
             )
@@ -2196,7 +2221,7 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif hour.get("confirmed"):
                 _LOGGER.info("Free hour %s is no longer held; it was cancelled", code)
                 del ledger["booked"][code]
-                ledger["declined"][code] = hour["end"]
+                self._remember(ledger, "declined", code, hour["end"])
             elif code in on_offer and now - hour["at"] >= BOOKING_CONFIRM:
                 _LOGGER.info("Free hour %s never showed as held; forgetting it", code)
                 del ledger["booked"][code]

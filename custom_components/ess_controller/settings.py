@@ -147,6 +147,10 @@ class RuntimeSettings:
     dashboard_created: bool = False
     """Set once the sidebar dashboard has been offered. Remembered so that
     deleting the dashboard is respected rather than undone on every restart."""
+    join_memory: dict[str, dict[str, str]] = field(default_factory=dict)
+    """Free hours cancelled by the user, and held hours already questioned,
+    each with when it ends. A restart that forgot them booked a cancelled
+    hour again."""
     overrides: dict[str, Any] = field(default_factory=dict)
 
     def sanitised(self) -> RuntimeSettings:

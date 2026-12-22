@@ -362,3 +362,15 @@ def held_hour_value(
         optimise(priced, start_soc, battery, grid, fixed).net_cost
         - optimise(free, start_soc, battery, grid, fixed).net_cost
     )
+
+
+def aware(value: Any) -> datetime | None:
+    """A moment from an entity attribute; None unless it carries a timezone."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value
+    return None

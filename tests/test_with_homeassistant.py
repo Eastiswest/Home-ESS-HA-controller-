@@ -7522,6 +7522,17 @@ class TestSessionsAreJoinedForYou:
         await self._cycle(hass, coordinator)
         assert len(self._doubts(sent)) == 1
 
+    async def test_a_restart_does_not_question_the_same_hour_again(self, hass):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass)
+        self._hold_an_hour(hass)
+        coordinator.settings.away = True
+        await self._look_twice(hass, coordinator)
+        assert len(self._doubts(sent)) == 1
+        hass.data.pop("ess_controller_joins")
+        await self._look_twice(hass, coordinator)
+        assert len(self._doubts(sent)) == 1
+
     async def test_an_hour_the_plan_will_not_charge_in_is_questioned(self, hass):
         sent = self._phone(hass)
         coordinator = await self._coordinator(hass)
@@ -7607,6 +7618,12 @@ class TestSessionsAreJoinedForYou:
         ledger["retry"].clear()
         await self._cycle(hass, coordinator)
         assert len(calls) == 1, "booked again after being cancelled"
+
+        # A restart loses the ledger; the cancellation is kept with the settings.
+        assert code in coordinator.settings.join_memory["declined"]
+        hass.data.pop("ess_controller_joins")
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1, "booked again after a restart"
 
     async def test_a_booking_that_never_shows_as_held_is_forgotten(self, hass):
         calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
