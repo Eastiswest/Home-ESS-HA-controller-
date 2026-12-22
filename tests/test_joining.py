@@ -486,3 +486,52 @@ class TestWhatAHeldHourIsWorth:
             )
             is None
         )
+
+
+class TestTwoHeldHoursOnOneDay:
+    """Each valued with the other still free, two hours the pack has room
+    for one of both looked worthless, and both were questioned."""
+
+    @staticmethod
+    def _day():
+        # From nine on the day, the night's cheap window behind it.
+        day = [s for s in slots(0.2) if s.start >= datetime(2026, 12, 25, 9)]
+        first = (datetime(2026, 12, 25, 14), datetime(2026, 12, 25, 15))
+        second = (datetime(2026, 12, 25, 15), datetime(2026, 12, 25, 16))
+        held = with_free_window(with_free_window(day, *first), *second)
+        return held, first, second
+
+    @staticmethod
+    def _value(day, hour):
+        return held_hour_value(
+            day,
+            80.0,
+            battery(),
+            grid(),
+            OptimiserSettings(fill_price=NIGHT, refill_price=NIGHT),
+            *hour,
+            lambda _moment: DAY,
+        )
+
+    def test_only_one_of_the_pair_is_surplus(self):
+        from custom_components.ess_controller.joining import at_ordinary_price
+
+        held, first, second = self._day()
+        each = (self._value(held, first), self._value(held, second))
+        assert max(each) < 16.0, each
+        without_first = at_ordinary_price(held, *first, lambda _moment: DAY)
+        assert self._value(without_first, second) > 40.0
+
+    def test_an_hour_put_back_costs_what_it_would_have(self):
+        from custom_components.ess_controller.joining import at_ordinary_price
+
+        held, first, _second = self._day()
+        back = at_ordinary_price(held, *first, lambda _moment: DAY)
+        assert [s.import_price for s in back if first[0] <= s.start < first[1]] == [
+            DAY,
+            DAY,
+        ]
+        assert sum(1 for s in back if s.import_price == 0.0) == 2
+        assert at_ordinary_price(held, *first, lambda _moment: None) is None
+        gone = (datetime(2027, 1, 5, 14), datetime(2027, 1, 5, 15))
+        assert at_ordinary_price(held, *gone, lambda _moment: DAY) is None

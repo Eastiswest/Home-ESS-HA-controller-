@@ -323,6 +323,31 @@ def filling_days(
     return found
 
 
+def at_ordinary_price(
+    slots: list[HorizonSlot],
+    start: datetime,
+    end: datetime,
+    price_without: Callable[[datetime], float | None],
+) -> list[HorizonSlot] | None:
+    """``slots`` with a free hour put back to what it would otherwise cost.
+
+    None when the horizon does not cover the hour or its ordinary price is
+    not known.
+    """
+    priced: list[HorizonSlot] = []
+    found = False
+    for slot in slots:
+        if slot.start >= start and slot.end <= end:
+            price = price_without(slot.start)
+            if price is None:
+                return None
+            priced.append(replace(slot, import_price=price))
+            found = True
+        else:
+            priced.append(slot)
+    return priced if found else None
+
+
 def held_hour_value(
     slots: list[HorizonSlot],
     start_soc: float,
@@ -337,21 +362,15 @@ def held_hour_value(
 
     The plan's cost with the hour at its ordinary price, less its cost with
     the hour free; scored like an hour on offer, so the two figures mean the
-    same thing. None when the horizon does not cover the hour or its ordinary
-    price is not known.
+    same thing. Every other hour is taken as ``slots`` has it, so of two
+    held hours each is valued given the other: to find the one that is
+    surplus, value them in turn with :func:`at_ordinary_price` between.
+    None when the horizon does not cover the hour or its ordinary price is
+    not known.
     """
-    inside = [slot for slot in slots if slot.start >= start and slot.end <= end]
-    if not inside:
+    priced = at_ordinary_price(slots, start, end, price_without)
+    if priced is None:
         return None
-    priced: list[HorizonSlot] = []
-    for slot in slots:
-        if slot.start >= start and slot.end <= end:
-            price = price_without(slot.start)
-            if price is None:
-                return None
-            priced.append(replace(slot, import_price=price))
-        else:
-            priced.append(slot)
     fixed = replace(
         settings,
         terminal_mode=TERMINAL_MODE_FIXED,

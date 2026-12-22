@@ -7497,10 +7497,16 @@ class TestSessionsAreJoinedForYou:
             m for m in sent if m["title"] == "Battery: a booked free hour may go unused"
         ]
 
+    @staticmethod
+    def _look_again(coordinator):
+        """As if half an hour had passed since the last review."""
+        held = coordinator._join_ledger()["held"]
+        held.get(coordinator.entry.entry_id, {})["checked"] = None
+
     async def _look_twice(self, hass, coordinator):
         """Two reviews, as if half an hour apart."""
         await self._cycle(hass, coordinator)
-        coordinator._join_ledger()["held_checked"] = None
+        self._look_again(coordinator)
         await self._cycle(hass, coordinator)
 
     async def test_a_held_hour_that_will_go_unused_is_said_once_in_time_to_cancel(
@@ -7514,11 +7520,11 @@ class TestSessionsAreJoinedForYou:
         coordinator.settings.away = True
         await self._cycle(hass, coordinator)
         assert self._doubts(sent) == [], "said on the first look"
-        coordinator._join_ledger()["held_checked"] = None
+        self._look_again(coordinator)
         await self._cycle(hass, coordinator)
         assert len(self._doubts(sent)) == 1
         assert "set to Away" in self._doubts(sent)[0]["message"]
-        coordinator._join_ledger()["held_checked"] = None
+        self._look_again(coordinator)
         await self._cycle(hass, coordinator)
         assert len(self._doubts(sent)) == 1
 
@@ -7530,6 +7536,95 @@ class TestSessionsAreJoinedForYou:
         await self._look_twice(hass, coordinator)
         assert len(self._doubts(sent)) == 1
         hass.data.pop("ess_controller_joins")
+        await self._look_twice(hass, coordinator)
+        assert len(self._doubts(sent)) == 1
+
+    async def test_an_override_over_before_the_hour_is_no_reason_to_doubt_it(self, hass):
+        from homeassistant.util import dt as dt_util
+
+        from custom_components.ess_controller.models import Override, SlotAction
+
+        start, _end = self._hold_an_hour(hass)
+        coordinator = await self._coordinator(hass)
+        coordinator.override = Override(
+            action=SlotAction.SELF_USE, until=dt_util.utcnow() + timedelta(hours=1)
+        )
+        assert coordinator._plan_will_drive(start) is True
+        coordinator.override = Override(
+            action=SlotAction.SELF_USE, until=start + timedelta(minutes=30)
+        )
+        assert coordinator._plan_will_drive(start) is False
+
+    async def test_a_cheap_hour_is_judged_against_what_it_cost(self, hass, monkeypatch):
+        """Booked over a bar of 10p a token, a one-token hour worth 12p was
+        questioned half an hour later by a flat floor above it."""
+        from homeassistant.util import dt as dt_util
+
+        from custom_components.ess_controller import joining
+
+        monkeypatch.setattr(joining, "held_hour_value", lambda *_a, **_k: 12.0)
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass)
+        start, end = self._hold_an_hour(hass)
+        coordinator._join_ledger()["booked"]["HELD"] = {
+            "start": start,
+            "end": end,
+            "tokens": 1,
+            "entity_id": self.POWER_UP,
+            "at": dt_util.utcnow(),
+        }
+        await self._look_twice(hass, coordinator)
+        assert self._doubts(sent) == []
+        # With nothing known of its cost, 12p is under the floor.
+        coordinator._join_ledger()["booked"].clear()
+        self._look_again(coordinator)
+        await self._look_twice(hass, coordinator)
+        assert len(self._doubts(sent)) == 1
+        assert "worth about 12p" in self._doubts(sent)[0]["message"]
+
+    async def test_of_two_held_hours_only_the_surplus_one_is_questioned(
+        self, hass, monkeypatch
+    ):
+        """Each valued with the other still free, both looked worthless."""
+        from custom_components.ess_controller import joining
+
+        first, _ = self._hour(18)
+        second, _ = self._hour(19)
+        hass.states.async_set(
+            self.POWER_UP,
+            "on",
+            {
+                "available_events": [],
+                "events": [
+                    {
+                        "id": str(index),
+                        "code": f"HELD_{index}",
+                        "start": start.isoformat(),
+                        "end": (start + timedelta(hours=1)).isoformat(),
+                    }
+                    for index, start in enumerate((first, second))
+                ],
+            },
+        )
+
+        def value(slots, _soc, _battery, _grid, _settings, start, _end, _price):
+            # Worth having only once the other hour is no longer free.
+            other = second if start == first else first
+            other_free = any(
+                s.import_price == 0.0
+                for s in slots
+                if other <= s.start < other + timedelta(hours=1)
+            )
+            return 5.0 if other_free else 60.0
+
+        monkeypatch.setattr(joining, "held_hour_value", value)
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass)
+        await self._look_twice(hass, coordinator)
+        doubts = self._doubts(sent)
+        assert len(doubts) == 1, [m["message"] for m in doubts]
+        # And on later looks the second is still valued without the first.
+        self._look_again(coordinator)
         await self._look_twice(hass, coordinator)
         assert len(self._doubts(sent)) == 1
 
@@ -7556,10 +7651,10 @@ class TestSessionsAreJoinedForYou:
         coordinator.settings.away = True
         await self._cycle(hass, coordinator)
         coordinator.settings.away = False
-        coordinator._join_ledger()["held_checked"] = None
+        self._look_again(coordinator)
         await self._cycle(hass, coordinator)
         coordinator.settings.away = True
-        coordinator._join_ledger()["held_checked"] = None
+        self._look_again(coordinator)
         await self._cycle(hass, coordinator)
         assert self._doubts(sent) == [], "one look, a clear one, then one look: never two"
 

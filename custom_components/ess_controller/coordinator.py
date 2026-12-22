@@ -19,7 +19,7 @@ import asyncio
 import logging
 import os
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -301,7 +301,11 @@ BOOKING_CONFIRM = timedelta(minutes=30)
 # units, on two looks running.
 HELD_REVIEW_WINDOW = timedelta(hours=24)
 HELD_REVIEW_LATEST = timedelta(minutes=10)
-HELD_WORTH_FLOOR = 20.0
+HELD_WORTH_FLOOR = 16.0
+# ...or, where the tokens it cost are known, this share of the bar it was
+# booked over: a flat floor questioned a one-token hour the moment it was
+# booked.
+HELD_FLOOR_SHARE = 0.8
 HELD_DOUBT_LOOKS = 2
 # No tokens are spent this soon after start-up.
 JOIN_STARTUP_PAUSE = timedelta(minutes=10)
@@ -1719,9 +1723,8 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "booked": {},
                 "warned": set(),
                 "declined": {},
-                "doubts": {},
                 "doubted": {},
-                "held_checked": None,
+                "held": {},
                 "quiet_until": None,
                 "lock": asyncio.Lock(),
             },
@@ -2105,11 +2108,16 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             await self._async_notify(title, message, f"join_{offer.code}")
 
-    def _plan_is_driving(self) -> bool:
+    def _plan_will_drive(self, at: datetime) -> bool:
+        """Whether the plan is set to be driving the inverter at ``at``.
+
+        A manual override that ends before then is not a reason to doubt it.
+        """
+        override = self.override
         return bool(
             self.settings.controlling
             and self.settings.strategy == STRATEGY_AUTO
-            and self.override is None
+            and (override is None or override.until <= at)
         )
 
     def _upcoming_free_hours(self, now: datetime) -> list[SessionEvent]:
@@ -2140,24 +2148,48 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self._notify_service() is None:
             return
-        upcoming = self._upcoming_free_hours(now)
+        # Each entry keeps its own count: shared, one entry with no hours of
+        # its own wiped the other's first look before the second came round.
+        mine = ledger["held"].setdefault(
+            self.entry.entry_id, {"checked": None, "doubts": {}}
+        )
+        upcoming = sorted(self._upcoming_free_hours(now), key=lambda hour: hour.start)
         if not upcoming:
-            ledger["doubts"] = {}
+            mine["doubts"] = {}
             return
-        if ledger["held_checked"] is not None and (
-            now - ledger["held_checked"] < HAPPY_HOUR_REVIEW
-        ):
+        if mine["checked"] is not None and now - mine["checked"] < HAPPY_HOUR_REVIEW:
             return
-        ledger["held_checked"] = now
+        mine["checked"] = now
+        raw = self._raw_import_prices
+
+        def price_without(moment: datetime) -> float | None:
+            return raw.price_at(moment) if raw is not None else None
+
         doubts: dict[str, int] = {}
+        working = slots
         for session in upcoming:
             key = session.start.isoformat()
-            if key in ledger["doubted"]:
-                continue
-            reason = await self._held_hour_doubt(session, slots, soc)
+            known = key in ledger["doubted"]
+            reason = (
+                None
+                if known
+                else await self._held_hour_doubt(
+                    session, working, soc, price_without, ledger
+                )
+            )
+            if known or reason is not None:
+                # The next hour is valued as if this one were given up. Each
+                # valued with the other still free, two hours the pack had
+                # room for one of were both called worthless.
+                working = (
+                    joining.at_ordinary_price(
+                        working, session.start, session.end, price_without
+                    )
+                    or working
+                )
             if reason is None:
                 continue
-            doubts[key] = ledger["doubts"].get(key, 0) + 1
+            doubts[key] = mine["doubts"].get(key, 0) + 1
             if doubts[key] < HELD_DOUBT_LOOKS:
                 continue
             self._remember(ledger, "doubted", key, session.end)
@@ -2165,19 +2197,33 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 dt_util.as_local(session.start), dt_util.as_local(session.end), reason
             )
             await self._async_notify(title, message, f"held_{key}")
-        ledger["doubts"] = doubts
+        mine["doubts"] = doubts
+
+    @staticmethod
+    def _held_floor(session: SessionEvent, ledger: dict[str, Any]) -> float:
+        """Below what a held hour is questioned, in minor units."""
+        for hour in ledger["booked"].values():
+            if (hour["start"], hour["end"]) == (session.start, session.end):
+                tokens = hour.get("tokens")
+                if tokens:
+                    return HELD_FLOOR_SHARE * joining.MIN_VALUE_PER_TOKEN * tokens
+        return HELD_WORTH_FLOOR
 
     async def _held_hour_doubt(
-        self, session: SessionEvent, slots: list[Any], soc: float
+        self,
+        session: SessionEvent,
+        slots: list[Any],
+        soc: float,
+        price_without: Callable[[datetime], float | None],
+        ledger: dict[str, Any],
     ) -> str | None:
         """Why a held free hour looks like going unused, or None if it does not."""
         if self.settings.away:
             return "the house is set to Away"
-        if not self._plan_is_driving():
+        if not self._plan_will_drive(session.start):
             return "the plan is not driving the inverter, so nothing will charge in it"
         if not self.battery.valid:
             return None
-        raw = self._raw_import_prices
         value = await self.hass.async_add_executor_job(
             joining.held_hour_value,
             slots,
@@ -2187,9 +2233,9 @@ class EssCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.optimiser_settings(),
             session.start,
             session.end,
-            raw.price_at if raw is not None else (lambda _moment: None),
+            price_without,
         )
-        if value is None or value >= HELD_WORTH_FLOOR:
+        if value is None or value >= self._held_floor(session, ledger):
             return None
         return f"it is now worth about {max(value, 0.0):.0f}p on the forecast"
 
