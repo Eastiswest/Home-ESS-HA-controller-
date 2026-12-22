@@ -2663,6 +2663,43 @@ class TestAScheduledTariffFillsItsCheapWindow:
         assert plan.slots[40].action is SlotAction.CHARGE
         assert plan.slots[40].soc_end > plan.slots[40].soc_start + 5.0
 
+    def test_the_night_leaves_room_for_a_free_hour_in_the_morning(self):
+        """A booked free hour at 10:00. Filled to the top at 9.5p, the pack had
+        room for only the 1.4 kWh the morning used and turned the rest of the
+        hour away. The night now stops short by what the free hour can put
+        in, less that drain, and the free hour finishes the job for nothing."""
+        free = {28: 0.0, 29: 0.0}  # 10:00 to 11:00 the next day
+        plan = self._plan(self._slots(prices=free))
+        lean = self._plan(self._slots(prices=free), fill=False)
+        # Two half-hours at 6 kW into the cells, less nine half-hours of
+        # standby out of them: about 4.3 kWh of a 22 kWh pack.
+        room = 2 * 3.0 * 0.95 - 9 * 0.15 / 0.95
+        night_end = self._window_end(plan).soc_end
+        assert night_end == pytest.approx(95.0 - room / 22.0 * 100.0, abs=2.5)
+        assert plan.slots[29].soc_end >= 94.0
+        free_kwh = sum(s.charge_ac_kwh for s in plan.slots[28:30])
+        assert free_kwh > 5.0
+        assert self._dear_buying(plan) == 0.0
+        # Never left short for it: the pack is well above what the forecast
+        # alone would have bought when the free hour opens.
+        assert plan.slots[27].soc_end > self._window_end(lean).soc_end - 1.0
+
+    def test_a_free_hour_straight_after_the_night_is_not_left_room_twice(self):
+        """A free hour that runs on from the window is part of the same run:
+        the sweep already leaves the charging to its last slots. Counted as
+        room on top, a quiet house ended the free hour at 71%."""
+        free = {19: 0.0, 20: 0.0}  # 05:30 to 06:30
+        for load in (0.05, 0.1, 0.3):
+            plan = self._plan(self._slots(load=load, prices=free))
+            assert plan.slots[20].soc_end >= 94.0, (load, plan.slots[20].soc_end)
+
+    def test_a_free_hour_the_day_has_already_made_room_for_changes_nothing(self):
+        """By 16:00 the house has used more than the hour can put back, so
+        the night fills to the top as before."""
+        free = {40: 0.0, 41: 0.0}
+        plan = self._plan(self._slots(load=0.3, prices=free))
+        assert self._window_end(plan).soc_end >= 94.0
+
     def test_a_mid_rate_is_not_a_window(self):
         """Three rates, as on Cosy or Economy 10: only the lowest fills."""
         afternoon = dict.fromkeys(range(34, 40), 20.0)  # 13:00 to 16:00

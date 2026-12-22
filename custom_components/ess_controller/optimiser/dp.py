@@ -860,9 +860,13 @@ def _fill_targets(
     still needs its room kept. Only the surplus counts, so a morning that
     drains the pack before the sun arrives frees that much room by itself,
     and sun arriving inside a window is room the slots before it leave. Load
-    in a cheap slot is no drain, since the grid carries it there. With grid
-    charging refused there is nothing to fill with, and a horizon that is
-    cheap throughout has no window.
+    in a cheap slot is no drain, since the grid carries it there. A later slot
+    that is cheaper still -- a free hour after a night at the low rate -- is
+    counted like sun, for what it can charge: filled to the top at the night
+    rate, the pack had room for only what the morning used, and the rest of
+    the free hour was turned away. With grid charging refused there is
+    nothing to fill with, and a horizon that is cheap throughout has no
+    window.
     """
     none = [-1] * len(slots)
     if settings.fill_price is None or not slots or not grid.allow_grid_charge:
@@ -878,8 +882,20 @@ def _fill_targets(
             continue
         run = 0.0
         peak = 0.0
+        own_price = slots[index].import_price
+        same_run = True
         for later, slot in enumerate(slots[index + 1 :], index + 1):
             net = slot.pv_kwh - slot.load_kwh
+            same_run = same_run and cheap[later]
+            # Not in this slot's own run: there the sweep already leaves the
+            # charging to the last slots, and counted here as well the room
+            # was left twice.
+            if not same_run and slot.import_price < own_price - FILL_WINDOW_PRICE_EPS:
+                # What the charger and the connection can put in, sun included.
+                hours = slot.duration_hours
+                net = min(
+                    battery.max_charge_kw * hours, grid.import_limit_kw * hours + net
+                )
             if cheap[later]:
                 net = max(net, 0.0)
             # Stored sun pays its way in; a drain pays its way out, and no
