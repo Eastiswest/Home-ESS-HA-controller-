@@ -152,6 +152,10 @@ CONF_SAVING_SESSION_ENTITIES: Final = "saving_session_entities"
 CONF_FREE_SESSION_ENTITIES: Final = "free_session_entities"
 CONF_SAVING_SESSION_RATE: Final = "saving_session_rate"
 CONF_ONLY_JOINED_SESSIONS: Final = "only_joined_sessions"
+# Join Power Down sessions and book happy hours through the Octopus Energy
+# integration. Off unless asked for: booking spends the account's tokens.
+CONF_AUTO_JOIN_SESSIONS: Final = "auto_join_sessions"
+DEFAULT_AUTO_JOIN_SESSIONS: Final = False
 CONF_SESSION_REWARD_EXPORT: Final = "session_reward_export"
 
 # Power cut anticipation

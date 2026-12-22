@@ -6881,3 +6881,378 @@ class TestFaultsReachThePhone:
         )
         assert end == first_run_end
         assert aim == next(s.soc_end for s in last_cheap if s.end == first_run_end)
+
+
+class TestSessionsAreJoinedForYou:
+    """Power Down sessions cost nothing to be in and were being joined by
+    hand; happy hours were being picked by eye. With the option on, the
+    controller joins the first and spends tokens on the second, through the
+    Octopus Energy integration's own actions."""
+
+    POWER_DOWN = "event.octopus_energy_a_test_octoplus_power_down_events"
+    POWER_UP = "event.octopus_energy_a_test_octoplus_power_up_events"
+    TOKENS = "sensor.octopus_energy_a_test_octoplus_weekend_happy_hour_tokens"
+    PHONE = "mobile_app_test"
+
+    async def _coordinator(self, hass, **options):
+        from homeassistant.setup import async_setup_component
+
+        await async_setup_component(hass, DOMAIN, {})
+        await _complete_flow(hass)
+        entry = hass.config_entries.async_entries(DOMAIN)[0]
+        hass.config_entries.async_update_entry(
+            entry,
+            options={
+                **entry.options,
+                "saving_session_entities": [self.POWER_DOWN],
+                "free_session_entities": [self.POWER_UP],
+                "notify_service": self.PHONE,
+                "import_provider": "tou",
+                "import_tou_schedule": "00:30-05:30=9.5,05:30-00:30=33.56",
+                "import_fixed_rate": 33.56,
+                **options,
+            },
+        )
+        await hass.async_block_till_done()
+        coordinator = hass.data[DOMAIN][entry.entry_id]
+        self._arm(coordinator)
+        return coordinator
+
+    @staticmethod
+    def _arm(coordinator, controlling: bool = True) -> None:
+        """A readable battery, the plan in control, and start-up behind it."""
+        from homeassistant.util import dt as dt_util
+
+        from custom_components.ess_controller.inverter.battery import BatteryReading
+
+        coordinator._battery_source.read = lambda *_a, **_k: BatteryReading(
+            soc=25.0, soc_source="sensor.soc", capacity_kwh=22.0
+        )
+        coordinator.settings.enabled = True
+        coordinator.settings.dry_run = not controlling
+        coordinator._joining_from = dt_util.utcnow() - timedelta(seconds=1)
+
+    def _octopus(self, hass, *names, fail: str | None = None) -> list[tuple[str, dict]]:
+        calls: list[tuple[str, dict]] = []
+
+        def make(name):
+            async def handler(call):
+                calls.append((name, dict(call.data)))
+                if fail:
+                    from homeassistant.exceptions import ServiceValidationError
+
+                    raise ServiceValidationError(fail)
+
+            return handler
+
+        for name in names:
+            hass.services.async_register("octopus_energy", name, make(name))
+        return calls
+
+    def _phone(self, hass) -> list[dict]:
+        sent: list[dict] = []
+
+        async def handler(call):
+            sent.append(dict(call.data))
+
+        hass.services.async_register("notify", self.PHONE, handler)
+        return sent
+
+    @staticmethod
+    def _hour(hours_ahead: int):
+        from homeassistant.util import dt as dt_util
+
+        start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) + timedelta(
+            hours=hours_ahead
+        )
+        return start, start + timedelta(hours=1)
+
+    def _offer_power_down(self, hass, code="EVENT_PD_1", hours_ahead=20):
+        start, end = self._hour(hours_ahead)
+        hass.states.async_set(
+            self.POWER_DOWN,
+            "on",
+            {
+                "available_events": [
+                    {
+                        "id": "9600",
+                        "code": code,
+                        "start": start.isoformat(),
+                        "end": end.isoformat(),
+                        "octopoints_per_kwh": 63,
+                    }
+                ],
+                "joined_events": [],
+            },
+        )
+
+    def _offer_happy_hours(self, hass, tokens="4", cost=2, hours=(18, 19, 20, 21)):
+        offers = []
+        for index, ahead in enumerate(hours):
+            start, end = self._hour(ahead)
+            offers.append(
+                {
+                    "id": str(9000 + index),
+                    "code": f"EVENT_HH_{index}",
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "availability": "AVAILABLE",
+                    "token_cost": cost,
+                }
+            )
+        hass.states.async_set(
+            self.POWER_UP, "on", {"available_events": offers, "events": []}
+        )
+        hass.states.async_set(self.TOKENS, tokens)
+
+    async def _cycle(self, hass, coordinator):
+        await coordinator.async_refresh()
+        if coordinator._join_task is not None:
+            await coordinator._join_task
+        await hass.async_block_till_done()
+
+    async def test_nothing_is_joined_unless_asked(self, hass):
+        calls = self._octopus(
+            hass,
+            "join_octoplus_power_down_session_event",
+            "join_octoplus_weekend_happy_hour_event",
+        )
+        coordinator = await self._coordinator(hass)
+        self._offer_power_down(hass)
+        self._offer_happy_hours(hass)
+        await self._cycle(hass, coordinator)
+        assert calls == []
+        assert coordinator.joins_sessions is False
+
+    async def test_a_power_down_on_offer_is_joined_once_and_said(self, hass):
+        calls = self._octopus(hass, "join_octoplus_power_down_session_event")
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_power_down(hass)
+        await self._cycle(hass, coordinator)
+        assert calls == [
+            (
+                "join_octoplus_power_down_session_event",
+                {"event_code": "EVENT_PD_1", "entity_id": self.POWER_DOWN},
+            )
+        ]
+        assert [m["title"] for m in sent] == ["Battery: joined a Power Down session"]
+        # The entity takes minutes to show it as joined; it is not asked twice.
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1
+        recent = coordinator.diagnostics()["joining"]["recent"]
+        assert recent[-1]["code"] == "EVENT_PD_1" and recent[-1]["error"] is None
+
+    async def test_an_older_integration_s_action_is_used_when_that_is_all_there_is(
+        self, hass
+    ):
+        calls = self._octopus(hass, "join_octoplus_saving_session_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_power_down(hass)
+        await self._cycle(hass, coordinator)
+        assert [name for name, _ in calls] == ["join_octoplus_saving_session_event"]
+
+    async def test_happy_hours_are_booked_with_the_tokens_there_are(self, hass):
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="4", cost=2)
+        await self._cycle(hass, coordinator)
+        assert 1 <= len(calls) <= 2, calls
+        for name, data in calls:
+            assert name == "join_octoplus_weekend_happy_hour_event"
+            assert data["entity_id"] == self.POWER_UP
+            assert data["event_code"].startswith("EVENT_HH_")
+        assert len({data["event_code"] for _, data in calls}) == len(calls)
+        booked = [m for m in sent if m["title"] == "Battery: booked a free hour"]
+        assert len(booked) == len(calls)
+        assert (
+            "2 tokens" in booked[0]["message"] and "Worth about" in booked[0]["message"]
+        )
+        # Looked at again straight away, nothing more is spent.
+        await self._cycle(hass, coordinator)
+        assert len(calls) == len(booked)
+
+    async def test_no_tokens_books_nothing(self, hass):
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="1", cost=2)
+        await self._cycle(hass, coordinator)
+        assert calls == []
+        self._offer_happy_hours(hass, tokens="unknown", cost=2)
+        coordinator._join_ledger()["quiet_until"] = None
+        await self._cycle(hass, coordinator)
+        assert calls == []
+
+    async def test_tokens_are_not_spent_while_the_plan_is_only_advice(self, hass):
+        """An hour is valued by the charging the plan would do in it. In dry
+        run nothing is written to the inverter, so the hour would be bought
+        for a charge that never happens."""
+        calls = self._octopus(
+            hass,
+            "join_octoplus_weekend_happy_hour_event",
+            "join_octoplus_power_down_session_event",
+        )
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._arm(coordinator, controlling=False)
+        self._offer_happy_hours(hass)
+        self._offer_power_down(hass)
+        await self._cycle(hass, coordinator)
+        # A Power Down costs nothing and is joined all the same.
+        assert [name for name, _ in calls] == ["join_octoplus_power_down_session_event"]
+
+    async def test_nothing_is_booked_in_the_first_minutes_after_start_up(self, hass):
+        from homeassistant.util import dt as dt_util
+
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        coordinator._joining_from = dt_util.utcnow() + timedelta(minutes=5)
+        self._offer_happy_hours(hass)
+        await self._cycle(hass, coordinator)
+        assert calls == []
+
+    async def test_an_hour_with_no_readable_price_is_not_booked(self, hass):
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, cost=None)
+        await self._cycle(hass, coordinator)
+        assert calls == []
+
+    async def test_a_day_filling_up_out_of_view_is_said_once_and_not_booked(self, hass):
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        offers = []
+        for index, ahead in enumerate((120, 121, 122, 123)):
+            start, end = self._hour(ahead)
+            offers.append(
+                {
+                    "id": str(index),
+                    "code": f"EVENT_FAR_{index}",
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "availability": "LOW" if index % 2 else "FULL",
+                    "token_cost": 2,
+                }
+            )
+        hass.states.async_set(
+            self.POWER_UP, "on", {"available_events": offers, "events": []}
+        )
+        hass.states.async_set(self.TOKENS, "4")
+        await self._cycle(hass, coordinator)
+        await self._cycle(hass, coordinator)
+        assert calls == []
+        titles = [m["title"] for m in sent]
+        assert titles.count("Battery: free hours are filling up") >= 1
+        assert len(titles) == len({m["data"]["tag"] for m in sent}), "one message a day"
+
+    async def test_an_hour_booked_here_is_planned_as_free_straight_away(self, hass):
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="2", cost=2)
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1
+        # The entity still lists the hour as on offer; the plan has it free.
+        await self._cycle(hass, coordinator)
+        free = [s for s in coordinator.plan.slots if s.import_price == 0.0]
+        assert len(free) == 2
+        assert [s.source for s in coordinator.sessions] == ["booked_here"]
+
+    async def test_a_reload_does_not_send_the_same_bookings_again(self, hass):
+        """Every options change reloads the entry. With the record kept on the
+        coordinator, the next cycle booked the same hours a second time while
+        the Octopus entity still listed them as on offer."""
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="4", cost=2)
+        await self._cycle(hass, coordinator)
+        first = len(calls)
+        assert first >= 1
+        entry = hass.config_entries.async_entries(DOMAIN)[0]
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        reloaded = hass.data[DOMAIN][entry.entry_id]
+        assert reloaded is not coordinator
+        self._arm(reloaded)
+        self._offer_happy_hours(hass, tokens="4", cost=2)  # the entity has not caught up
+        await self._cycle(hass, reloaded)
+        assert len(calls) == first
+
+    async def test_a_booking_made_here_is_held_before_the_entity_says_so(self, hass):
+        """Once the settle time has passed with the entity still behind, the
+        hours booked here are scored as free and their codes left alone."""
+        calls = self._octopus(hass, "join_octoplus_weekend_happy_hour_event")
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_happy_hours(hass, tokens="2", cost=2)
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1
+        booked = calls[0][1]["event_code"]
+        ledger = coordinator._join_ledger()
+        assert list(ledger["booked"]) == [booked]
+        ledger["quiet_until"] = None
+        ledger["retry"].clear()
+        self._offer_happy_hours(
+            hass, tokens="2", cost=2
+        )  # stale: balance and list unchanged
+        await self._cycle(hass, coordinator)
+        assert booked not in [data["event_code"] for _, data in calls[1:]]
+
+    async def test_a_refusal_is_said_and_left_alone_and_the_battery_carries_on(
+        self, hass
+    ):
+        calls = self._octopus(
+            hass, "join_octoplus_power_down_session_event", fail="Event is full"
+        )
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_power_down(hass)
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1
+        assert [m["title"] for m in sent] == [
+            "Battery: could not join a Power Down session"
+        ]
+        assert "Event is full" in sent[0]["message"]
+        await self._cycle(hass, coordinator)
+        assert len(calls) == 1, "a refusal is not repeated every five minutes"
+        assert coordinator.last_update_success is True
+        assert coordinator.plan is not None
+
+    async def test_without_the_octopus_integration_it_does_nothing_and_says_nothing(
+        self, hass
+    ):
+        sent = self._phone(hass)
+        coordinator = await self._coordinator(hass, auto_join_sessions=True)
+        self._offer_power_down(hass)
+        self._offer_happy_hours(hass)
+        await self._cycle(hass, coordinator)
+        assert sent == []
+        assert coordinator.last_update_success is True
+
+    async def test_an_hour_on_offer_is_not_planned_as_free(self, hass):
+        """Listed beside the booked ones, the bookable hours were all read as
+        free and the plan charged through them at the day rate."""
+        coordinator = await self._coordinator(hass)
+        self._offer_happy_hours(hass)
+        await self._cycle(hass, coordinator)
+        assert coordinator.sessions == []
+        assert all(s.import_price > 0 for s in coordinator.plan.slots)
+        # Booked, the same hour is free.
+        start, end = self._hour(18)
+        hass.states.async_set(
+            self.POWER_UP,
+            "on",
+            {
+                "available_events": [],
+                "events": [
+                    {
+                        "id": "1",
+                        "code": "1",
+                        "start": start.isoformat(),
+                        "end": end.isoformat(),
+                    }
+                ],
+            },
+        )
+        await self._cycle(hass, coordinator)
+        free = [s for s in coordinator.plan.slots if s.import_price == 0.0]
+        assert [s.start for s in free] == [start, start + timedelta(minutes=30)]

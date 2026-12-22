@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from custom_components.ess_controller.alerts import (
+    booked_alert,
+    filling_alert,
+    join_failed_alert,
+    joined_alert,
     problem_alert,
     resolved_alert,
     window_short_alert,
@@ -50,3 +56,35 @@ class TestTheOtherAlerts:
         title, message = window_short_alert(95.0, 71.4)
         assert title == "Battery: cheap window ended short"
         assert "71%" in message and "95%" in message
+
+
+class TestJoiningAlerts:
+    START, END = datetime(2026, 12, 25, 15, 0), datetime(2026, 12, 25, 16, 0)
+
+    def test_a_power_down_joined(self):
+        assert joined_alert(self.START, self.END) == (
+            "Battery: joined a Power Down session",
+            "Fri 25 Dec 15:00 to 16:00",
+        )
+
+    def test_a_free_hour_booked_says_what_it_cost_and_what_it_is_worth(self):
+        title, message = booked_alert(self.START, self.END, 2, 165.9)
+        assert title == "Battery: booked a free hour"
+        assert (
+            message
+            == "Fri 25 Dec 15:00 to 16:00 for 2 tokens. Worth about 166p on the forecast."
+        )
+        assert "for 1 token." in booked_alert(self.START, self.END, 1, 50.0)[1]
+
+    def test_a_refusal_carries_the_supplier_s_reason(self):
+        title, message = join_failed_alert(
+            "a free hour", self.START, self.END, "Event is full"
+        )
+        assert title == "Battery: could not join a free hour"
+        assert message.endswith("Event is full")
+
+    def test_a_day_filling_up_says_when_the_plan_will_get_to_it(self):
+        title, message = filling_alert(self.START.date(), datetime(2026, 12, 24, 14, 0))
+        assert title == "Battery: free hours are filling up"
+        assert "Fri 25 Dec" in message and "until Thu 14:00" in message
+        assert "yet" in filling_alert(self.START.date(), None)[1]

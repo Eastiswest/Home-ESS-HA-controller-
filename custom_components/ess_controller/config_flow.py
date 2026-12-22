@@ -34,6 +34,7 @@ from .const import (
     CONF_ALLOW_EXPORT,
     CONF_ALLOW_GRID_CHARGE,
     CONF_APPLIANCE_CONTROL,
+    CONF_AUTO_JOIN_SESSIONS,
     CONF_BATTERY_CAPACITY,
     CONF_BATTERY_CAPACITY_ENTITY,
     CONF_BATTERY_COST,
@@ -118,6 +119,7 @@ from .const import (
     CONF_WEATHER_ENTITY,
     DEFAULT_AGILE_PREDICT,
     DEFAULT_AGILE_PREDICT_EXPORT,
+    DEFAULT_AUTO_JOIN_SESSIONS,
     DEFAULT_BATTERY_CAPACITY,
     DEFAULT_BATTERY_COST,
     DEFAULT_BATTERY_EXPECTED_CYCLES,
@@ -627,6 +629,9 @@ class EssFlowMixin:
                 _suggest(current, CONF_SESSION_REWARD_EXPORT, True): (
                     selector.BooleanSelector()
                 ),
+                _suggest(
+                    current, CONF_AUTO_JOIN_SESSIONS, DEFAULT_AUTO_JOIN_SESSIONS
+                ): selector.BooleanSelector(),
             }
         )
 

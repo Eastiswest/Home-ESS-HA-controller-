@@ -1,0 +1,389 @@
+"""Which sessions to join, and which free hours to spend tokens on."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import pytest
+
+from custom_components.ess_controller.joining import (
+    Offer,
+    choose_happy_hours,
+    filling_days,
+    joinable,
+    parse_offers,
+    with_free_window,
+)
+from custom_components.ess_controller.models import BatterySpec, GridSpec, HorizonSlot
+from custom_components.ess_controller.optimiser.dp import OptimiserSettings
+
+START = datetime(2026, 12, 24, 20, 0)
+NIGHT, DAY = 9.5, 33.56
+
+
+def slots(load: float = 0.65, count: int = 96) -> list[HorizonSlot]:
+    """From 20:00: 00:30-05:30 at 9.5p, 33.56p otherwise, a flat house."""
+    out = []
+    for index in range(count):
+        start = START + timedelta(minutes=30 * index)
+        minute = start.hour * 60 + start.minute
+        out.append(
+            HorizonSlot(
+                start=start,
+                end=start + timedelta(minutes=30),
+                import_price=NIGHT if 30 <= minute < 330 else DAY,
+                export_price=0.0,
+                pv_kwh=0.0,
+                load_kwh=load,
+            )
+        )
+    return out
+
+
+def battery() -> BatterySpec:
+    return BatterySpec(
+        capacity_kwh=22.0,
+        min_soc=20.0,
+        max_soc=95.0,
+        max_charge_kw=6.0,
+        max_discharge_kw=6.0,
+        charge_efficiency=0.95,
+        discharge_efficiency=0.95,
+        cycle_cost_per_kwh=1.5,
+    )
+
+
+def grid() -> GridSpec:
+    return GridSpec(
+        import_limit_kw=15.0,
+        export_limit_kw=0.0,
+        allow_export=False,
+        allow_grid_charge=True,
+        allow_battery_export=False,
+    )
+
+
+def christmas(availability: str = "AVAILABLE", cost: int = 2) -> list[Offer]:
+    """The eight hours on offer on the 25th, 08:00 to 16:00."""
+    return [
+        Offer(
+            code=f"EVENT_{hour}",
+            start=datetime(2026, 12, 25, hour),
+            end=datetime(2026, 12, 25, hour + 1),
+            token_cost=cost,
+            availability=availability,
+            entity_id="event.octopus_energy_a_test_octoplus_power_up_events",
+        )
+        for hour in range(8, 16)
+    ]
+
+
+def choose(offers, tokens, load=0.65, **kwargs):
+    return choose_happy_hours(
+        slots(load),
+        20.0,
+        battery(),
+        grid(),
+        OptimiserSettings(fill_price=NIGHT, refill_price=NIGHT),
+        offers,
+        tokens,
+        START,
+        **kwargs,
+    )
+
+
+class TestReadingWhatIsOnOffer:
+    ATTRIBUTES = {
+        "available_events": [
+            {
+                "id": "9646",
+                "code": "EVENT_176_251226",
+                "start": "2026-12-25T08:00:00+00:00",
+                "end": "2026-12-25T09:00:00+00:00",
+                "duration_in_minutes": 60,
+                "availability": "AVAILABLE",
+                "token_cost": 2,
+            },
+            {
+                "id": "9653",
+                "code": "EVENT_183_251226",
+                "start": "2026-12-25T15:00:00+00:00",
+                "end": "2026-12-25T16:00:00+00:00",
+                "availability": "low",
+                "token_cost": 3,
+            },
+            {"id": "1", "start": "2026-12-25T10:00:00+00:00", "end": "bad"},
+            {
+                "code": "",
+                "start": "2026-12-25T11:00:00+00:00",
+                "end": "2026-12-25T12:00:00+00:00",
+            },
+        ],
+        "events": [
+            {
+                "id": "24",
+                "code": "24",
+                "start": "2025-10-25T12:00:00+01:00",
+                "end": "2025-10-25T15:00:00+01:00",
+            }
+        ],
+    }
+
+    def test_the_octopus_entity_s_own_shape(self):
+        offers = parse_offers(self.ATTRIBUTES, "event.power_up")
+        assert [(o.code, o.token_cost, o.availability) for o in offers] == [
+            ("EVENT_176_251226", 2, "AVAILABLE"),
+            ("EVENT_183_251226", 3, "LOW"),
+        ]
+        assert offers[0].start.hour == 8 and offers[0].end.hour == 9
+        assert offers[0].entity_id == "event.power_up"
+
+    def test_a_power_down_offer_costs_no_tokens(self):
+        offers = parse_offers(
+            {
+                "available_events": [
+                    {
+                        "id": "9600",
+                        "code": "EVENT_PD",
+                        "start": "2026-12-28T17:00:00+00:00",
+                        "end": "2026-12-28T18:00:00+00:00",
+                        "octopoints_per_kwh": 63,
+                    }
+                ]
+            }
+        )
+        assert offers[0].token_cost is None
+
+    @pytest.mark.parametrize(
+        ("raw", "cost"),
+        [
+            (2, 2),
+            ("3", 3),
+            (2.0, 2),
+            ("2.0", 2),
+            (None, None),
+            ("", None),
+            (0, None),
+            (-2, None),
+            (1.5, None),
+            (True, None),
+            ("two", None),
+        ],
+    )
+    def test_only_a_whole_positive_number_is_a_price(self, raw, cost):
+        """A cost that cannot be read is unknown, not nothing. Read as nothing,
+        a renamed attribute would have had every hour on offer booked."""
+        entry = {
+            "code": "X",
+            "start": "2026-12-25T08:00:00+00:00",
+            "end": "2026-12-25T09:00:00+00:00",
+            "token_cost": raw,
+        }
+        assert parse_offers({"available_events": [entry]})[0].token_cost == cost
+
+    def test_a_renamed_cost_is_not_a_free_hour(self):
+        entry = {
+            "code": "X",
+            "start": "2026-12-25T08:00:00+00:00",
+            "end": "2026-12-25T09:00:00+00:00",
+            "tokenCost": 2,
+        }
+        assert parse_offers({"available_events": [entry]})[0].token_cost is None
+
+    def test_nothing_on_offer_is_nothing(self):
+        assert parse_offers({"available_events": None}) == []
+        assert parse_offers({}) == []
+        assert parse_offers(None) == []
+
+    def test_full_and_started_offers_are_not_worth_a_call(self):
+        offers = christmas()
+        full = [Offer("FULL", offers[0].start, offers[0].end, 2, "FULL")]
+        assert joinable(full, START) == []
+        assert joinable(offers, datetime(2026, 12, 25, 8, 50)) == offers[1:]
+        # Inside ten minutes of the hour is too late to be sure of landing.
+        assert offers[1] not in joinable(offers, datetime(2026, 12, 25, 8, 50, 1))
+
+
+class TestChoosingTheFreeHours:
+    """A token buys one hour, and the hours are not worth the same."""
+
+    def test_a_heating_day_books_the_late_afternoon(self):
+        """The house empties the pack by early evening. An hour at 15:00 puts
+        6 kWh back just before it would have run out; one at 08:00 tops up a
+        pack that has barely been touched."""
+        chosen = choose(christmas(), tokens=2)
+        assert len(chosen) == 1
+        assert chosen[0].offer.start.hour == 15
+        # About 6 kWh that would otherwise have been bought at the day rate.
+        assert chosen[0].value > 120.0
+
+    def test_a_second_hour_is_booked_for_what_it_adds(self):
+        chosen = choose(christmas(), tokens=4)
+        assert len(chosen) == 2
+        assert chosen[0].offer.start.hour == 15
+        assert chosen[1].offer.start.hour != 15
+        # Scored with the first already free: worth less than it was alone.
+        assert chosen[1].value < chosen[0].value
+
+    def test_tokens_that_do_not_cover_an_hour_book_nothing(self):
+        assert choose(christmas(), tokens=1) == []
+        assert choose(christmas(cost=3), tokens=2) == []
+
+    def test_an_hour_not_worth_its_tokens_is_left(self):
+        assert choose(christmas(), tokens=4, min_value_per_token=500.0) == []
+
+    def test_a_full_hour_is_passed_over_for_the_next_best(self):
+        offers = christmas()
+        offers[-1] = Offer("FULL", offers[-1].start, offers[-1].end, 2, "FULL")
+        chosen = choose(offers, tokens=2)
+        assert len(chosen) == 1
+        assert chosen[0].offer.start.hour == 14
+
+    def test_the_greedy_step_rescoring_is_marginal(self):
+        """With a made-up cost: each free slot saves 10, but only the first
+        two count. A third hour adds nothing and must not be booked."""
+
+        def cost_of(candidate):
+            free = sum(1 for s in candidate if s.import_price == 0.0)
+            return 100.0 - 10.0 * min(free, 4)
+
+        chosen = choose(christmas(), tokens=6, cost_of=cost_of, min_value_per_token=5.0)
+        assert len(chosen) == 2
+        assert [round(b.value) for b in chosen] == [20, 20]
+
+    def test_an_hour_with_no_known_price_is_never_booked(self):
+        offers = [Offer(o.code, o.start, o.end, None, "AVAILABLE") for o in christmas()]
+        assert choose(offers, tokens=8) == []
+
+    def test_an_hour_already_held_is_scored_as_free_and_not_bought_again(self):
+        """With 15:00 held the next hour is worth only what it adds."""
+        alone = choose(christmas(), tokens=2)
+        held = [(datetime(2026, 12, 25, 15), datetime(2026, 12, 25, 16))]
+        offers = [o for o in christmas() if o.start.hour != 15]
+        after = choose(offers, tokens=2, held=held)
+        assert len(after) == 1
+        assert after[0].value < alone[0].value * 0.6
+
+    def test_a_code_tried_recently_is_left_alone(self):
+        chosen = choose(christmas(), tokens=2, skip=frozenset({"EVENT_15"}))
+        assert len(chosen) == 1 and chosen[0].offer.code != "EVENT_15"
+
+    def test_a_day_is_not_scored_until_all_of_it_is_in_view(self):
+        """The horizon rolls forward, so a day's hours come into view earliest
+        first. Scored as they appeared, the tokens went on 08:00 and 09:00 a
+        day and a half ahead, before 15:00 could be seen."""
+        boxing_day = [
+            Offer(
+                o.code,
+                o.start + timedelta(days=1),
+                o.end + timedelta(days=1),
+                2,
+                "AVAILABLE",
+            )
+            for o in christmas()
+        ]
+
+        def at(count):
+            return choose_happy_hours(
+                slots(count=count),
+                20.0,
+                battery(),
+                grid(),
+                OptimiserSettings(fill_price=NIGHT, refill_price=NIGHT),
+                boxing_day,
+                4,
+                START,
+            )
+
+        # 20:00 on the 24th plus 37.5 h ends at 09:30 on the 26th: one hour in view.
+        assert at(75) == []
+        # Plus 44 h ends at 16:00, with the last hour: its evening is not in
+        # view yet, and without that the hour is worth only the night rate.
+        assert at(88) == []
+        # Plus 54 h ends at 02:00 on the 27th: the day and the evening after it.
+        chosen = at(108)
+        assert chosen and chosen[0].offer.start.hour == 15
+
+    def test_a_day_the_plan_cannot_see_waits(self):
+        """Nothing is booked blind while there is no sign of running out."""
+        assert choose(self._next_week(), tokens=4) == []
+
+    @staticmethod
+    def _next_week(**availability):
+        """The same eight hours a week on, beyond any horizon."""
+        return [
+            Offer(
+                o.code,
+                o.start + timedelta(days=7),
+                o.end + timedelta(days=7),
+                2,
+                availability.get(f"h{o.start.hour}", "AVAILABLE"),
+            )
+            for o in christmas()
+        ]
+
+    def test_nothing_is_ever_booked_unscored(self):
+        """However fast a day beyond the horizon is filling. Booked on that
+        signal alone, one hour marked as running short five days out took
+        tokens with no idea what the hour was worth."""
+        assert choose(self._next_week(h15="LOW"), tokens=6) == []
+        assert choose(self._next_week(h15="FULL", h14="LOW", h13="LOW"), tokens=6) == []
+
+    def test_a_day_filling_before_it_can_be_scored_is_reported(self):
+        quiet = self._next_week(h15="LOW")
+        assert filling_days(slots(), quiet, START) == []
+        busy = self._next_week(h15="FULL", h14="FULL", h13="LOW", h12="LOW")
+        found = filling_days(slots(), busy, START)
+        assert [day for day, _ in found] == [datetime(2027, 1, 1).date()]
+        # In view once the horizon reaches ten hours past 16:00: 48 h before
+        # 02:00 on the 2nd.
+        assert found[0][1] == datetime(2026, 12, 31, 2, 0)
+
+    def test_a_day_with_an_hour_held_or_already_in_view_is_not_reported(self):
+        busy = self._next_week(h15="FULL", h14="FULL", h13="LOW", h12="LOW")
+        held = [(busy[0].start, busy[0].end)]
+        assert filling_days(slots(), busy, START, held) == []
+        today = [
+            Offer(o.code, o.start, o.end, 2, "LOW" if o.start.hour > 11 else "FULL")
+            for o in christmas()
+        ]
+        assert filling_days(slots(), today, START) == []
+
+    def test_hours_worth_the_same_go_to_the_latest(self):
+        """On a mild day every hour displaces the same night-rate energy; the
+        pennies between them are the optimiser's level grid."""
+        chosen = choose(christmas(), tokens=2, load=0.2)
+        assert len(chosen) == 1
+        assert chosen[0].offer.start.hour == 15
+
+    def test_a_mild_day_does_not_take_the_tokens_while_another_is_still_to_come(self):
+        """Saturday's hours only displace night-rate energy. With Sunday on
+        offer and not yet in view, the tokens wait for a day that may need
+        them; with nothing else listed, they are spent."""
+        saturday = christmas()
+        sunday = [
+            Offer(
+                f"S{o.code}",
+                o.start + timedelta(days=1),
+                o.end + timedelta(days=1),
+                2,
+                "AVAILABLE",
+            )
+            for o in saturday
+        ]
+        assert choose(saturday + sunday, tokens=4, load=0.2) == []
+        assert len(choose(saturday, tokens=4, load=0.2)) >= 1
+        # A heating day is worth it whatever else is coming.
+        heating = choose(saturday + sunday, tokens=4)
+        assert heating and heating[0].offer.start.hour == 15
+
+    def test_a_free_window_frees_only_the_slots_inside_it(self):
+        day = slots()
+        freed = with_free_window(
+            day, datetime(2026, 12, 25, 15), datetime(2026, 12, 25, 16)
+        )
+        zero = [s.start for s in freed if s.import_price == 0.0]
+        assert zero == [datetime(2026, 12, 25, 15, 0), datetime(2026, 12, 25, 15, 30)]
+        assert day[38].import_price == pytest.approx(DAY), (
+            "the caller's slots are untouched"
+        )
